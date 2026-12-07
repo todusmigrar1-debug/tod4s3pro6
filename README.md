@@ -6,7 +6,7 @@ NikuTodusS3 es un bot de Telegram que recibe archivos o enlaces públicos, los s
 
 ## Bot Todus y bot de IA separados
 
-Este repositorio/servicio ejecuta únicamente el bot principal Todus con `TELEGRAM_BOT_TOKEN`. El bot AiTod4S3 se mantiene en un repositorio y servicio de Railway independientes: [nikutodua/aitod4s3-bot](https://github.com/nikutodua/aitod4s3-bot). Configura allí `TELEGRAM_AI_BOT_TOKEN` y nunca reutilices el token del bot Todus. No despliegues un mismo token de Telegram en dos servicios de polling activos.
+Este repositorio/servicio ejecuta únicamente el bot principal Todus con `TELEGRAM_BOT_TOKEN`. El bot AiTod4S3 se mantiene en un servicio de Railway independiente; configura allí `TELEGRAM_AI_BOT_TOKEN` y nunca reutilices el token del bot Todus. No despliegues un mismo token de Telegram en dos servicios de polling activos.
 
 Los botones de los canales `@Dark_Zone_666` y `@darzPrbo` son promocionales: abrir los canales y pulsar **Ya me uní · continuar** habilita visualmente el acceso, sin comprobar membresías. Los canales son opcionales y el bot no requiere permisos de administrador en ellos. El bot secundario ofrece `/start` y `/reset`, funciona en chats privados y grupos donde Telegram le entregue los mensajes, muestra el indicador de escritura y un estado de trabajo, conserva hasta seis mensajes de contexto y presenta el código en bloques copiables.
 
@@ -37,8 +37,8 @@ Para que el bot detecte texto normal sin que los usuarios lo mencionen, agrégal
 Necesitas Docker con Docker Compose y un token creado con [@BotFather](https://t.me/BotFather).
 
 ```bash
-git clone https://github.com/nikutodua/tod4s3pro5.git
-cd tod4s3pro5
+git clone https://github.com/todusmigrar1-debug/tod4s3pro6.git
+cd tod4s3pro6
 cp .env.example .env
 ```
 
@@ -98,6 +98,6 @@ Con `MAX_FILE_SIZE_MIB=0` no hay un límite artificial de entrada. Esto no signi
 
 ## Despliegue en Railway
 
-Crea el servicio desde `https://github.com/nikutodua/tod4s3pro5` en la rama `main`; el backend activo es `https://tod4s3pro5-production.up.railway.app/`. Railway usa `Dockerfile` y `railway.json`. En **Variables**, configura `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BACKUP_CHAT_ID` y `BOT_DATA_DIR=/data`. Monta un Volume con ruta `/data`. Añade `TELEGRAM_API_ID` y `TELEGRAM_API_HASH` solo si el bot debe descargar reenvíos grandes de Telegram. Guarda los cambios y espera el redeploy.
+Crea el servicio desde `https://github.com/todusmigrar1-debug/tod4s3pro6` en la rama `main`; el backend activo es `https://tod4s3pro6-production.up.railway.app/`. Railway usa `Dockerfile` y `railway.json`. En **Variables**, configura `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BACKUP_CHAT_ID` y `BOT_DATA_DIR=/data`. Monta un Volume con ruta `/data`. Añade `TELEGRAM_API_ID` y `TELEGRAM_API_HASH` solo si el bot debe descargar reenvíos grandes de Telegram. Guarda los cambios y espera el redeploy.
 
 Si aparece el aviso de directorio **NO PERSISTENTE**, el volumen no está montado en `/data` o `BOT_DATA_DIR` apunta a otra ruta; los datos locales podrían perderse al redesplegar.

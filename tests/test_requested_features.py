@@ -157,11 +157,11 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn('if (prefs != null) checkForAppUpdate(true)', source)
         self.assertIn('connection.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0")', source)
         self.assertNotIn('putLong(PREF_LAST_UPDATE_CHECK, now)', source)
-        self.assertIn('API_BASE = "https://tod4s3pro5-production.up.railway.app"', source)
-        self.assertIn('UPDATE_MANIFEST_URL = "https://tod4s3pro5-production.up.railway.app/android-update.json"', source)
-        self.assertIn('host.equals("tod4s3pro5-production.up.railway.app")', source)
-        self.assertIn("raw.githubusercontent.com/nikutodua/tod4s3pro5", app_config)
-        self.assertEqual(release["manifest_url"], "https://tod4s3pro5-production.up.railway.app/android-update.json")
+        self.assertIn('API_BASE = "https://tod4s3pro6-production.up.railway.app"', source)
+        self.assertIn('UPDATE_MANIFEST_URL = "https://tod4s3pro6-production.up.railway.app/android-update.json"', source)
+        self.assertIn('host.equals("tod4s3pro6-production.up.railway.app")', source)
+        self.assertIn("raw.githubusercontent.com/todusmigrar1-debug/tod4s3pro6", app_config)
+        self.assertEqual(release["manifest_url"], "https://tod4s3pro6-production.up.railway.app/android-update.json")
         self.assertIn('storeFile = rootProject.file("../debug")', app_gradle)
         self.assertIn('manifest.optString("manifest_url", "")', source)
         self.assertIn('PREF_UPDATE_MANIFEST_URL', source)
@@ -210,7 +210,7 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("STATUS_PENDING_USER_ACTION", installer)
         self.assertIn("GITHUB_REPOSITORY", workflow)
         self.assertIn("raw.githubusercontent.com", workflow)
-        self.assertIn("tod4s3pro5-production.up.railway.app/android-update.json", workflow)
+        self.assertIn("tod4s3pro6-production.up.railway.app/android-update.json", workflow)
         self.assertIn("android-actions/setup-android@v4", workflow)
         self.assertIn("find . -maxdepth 1 -type f -name 'Tod4S3-Sync-v*.apk'", workflow)
         self.assertIn('for candidate in Tod4S3-Sync-v*.apk; do', workflow)
@@ -228,7 +228,7 @@ class RequestedFeatureTests(unittest.TestCase):
         release = json.loads((root / "web/android-update.json").read_text())
         self.assertEqual(
             release["apk_url"],
-            f"https://raw.githubusercontent.com/nikutodua/tod4s3pro5/main/{apks[0].name}",
+            f"https://raw.githubusercontent.com/todusmigrar1-debug/tod4s3pro6/main/{apks[0].name}",
         )
         self.assertEqual(release["sha256"], hashlib.sha256(apks[0].read_bytes()).hexdigest())
         self.assertFalse((root / "Tod4S3-Sync-latest.apk").exists())

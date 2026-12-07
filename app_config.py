@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import os
 
-DEFAULT_PUBLIC_SITE_URL = "https://tod4s3pro5-production.up.railway.app"
+DEFAULT_PUBLIC_SITE_URL = "https://tod4s3pro6-production.up.railway.app"
 ANDROID_UPDATE_MANIFEST_URL = (
-    "https://raw.githubusercontent.com/nikutodua/tod4s3pro5/main/web/android-update.json"
+    "https://raw.githubusercontent.com/todusmigrar1-debug/tod4s3pro6/main/web/android-update.json"
 )
 
 
