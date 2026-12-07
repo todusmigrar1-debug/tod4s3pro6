@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import bot
+from web_store import _safe_app_catalog_order
 
 
 def _use_store_files(monkeypatch, tmp_path):
@@ -18,32 +19,85 @@ def _buttons(markup):
     return [button for row in markup.inline_keyboard for button in row]
 
 
-def test_store_catalog_combines_premium_and_uploaded_files_with_dual_prices(monkeypatch, tmp_path):
+def test_catalog_contains_only_published_files_and_plans_keep_premium_offers(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
     bot.store_set_premium_referral_price(15, 75)
 
     catalog = bot.store_catalog()
-    premium = next(item for item in catalog if item["id"] == "premium-15")
+    premium = next(item for item in bot.store_premium_catalog() if item["id"] == "premium-15")
     product = next(item for item in catalog if item["id"] == product_id)
     text = bot.store_text()
     keyboard = bot.store_keyboard(123)
     labels = [button.text for button in _buttons(keyboard)]
 
+    assert [item["id"] for item in catalog] == [product_id]
     assert premium["price_cup"] == 250
     assert premium["referral_price"] == 75
     assert product["price_cup"] == 250
     assert product["referral_price"] == 40
     assert "Premium · 15 días" not in text
     assert "Guía digital" not in text
+    assert "Catálogo" in text
     assert "Página" not in text
-    assert any("Premium · 15 días" in label and "250 CUP" in label for label in labels)
     assert any("Guía digital" in label and "250 CUP" in label and "40$" in label for label in labels)
+    assert not any("Premium" in label for label in labels)
+    assert bot.store_get_item("premium-15")["kind"] == "premium"
+
+
+def test_admin_order_histories_keep_catalog_and_premium_separate(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
+    bot.store_create_cash_order(123, "premium-15", "Ana", "ana")
+    bot.store_create_cash_order(456, product_id, "Luis", "luis")
+
+    catalog_orders = bot.store_admin_orders_text()
+    premium_orders = bot.premium_admin_orders_text()
+    premium_callbacks = [button.callback_data for button in _buttons(bot.admin_premium_keyboard())]
+    catalog_copy = " ".join(catalog_orders.lower().replace("┃", " ").split())
+    premium_copy = " ".join(premium_orders.lower().replace("┃", " ").split())
+
+    assert "guía digital" in catalog_copy
+    assert "premium · 15 días" not in catalog_copy
+    assert "premium · 15 días" in premium_copy
+    assert "guía digital" not in premium_copy
+    assert "admin:premium:orders" in premium_callbacks
+
+
+def test_app_order_adapters_reject_premium_ids_but_bot_plan_orders_still_work(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
+
+    assert bot.store_get_catalog_product("premium-5") is None
+    assert bot.store_create_catalog_cash_order(123, "premium-5", "Ana", "ana") is None
+    ok, reason, order, _balance = bot.store_redeem_catalog_with_balance(
+        123, "premium-5", "Ana", "ana",
+    )
+    assert (ok, reason, order) == (False, "missing", None)
+    assert bot.store_create_catalog_cash_order(123, product_id, "Ana", "ana")["item"]["kind"] == "file"
+    assert bot.store_create_cash_order(123, "premium-5", "Ana", "ana")["item"]["kind"] == "premium"
+
+
+def test_mobile_catalog_order_serialization_excludes_premium_and_private_file_data():
+    file_order = {
+        "id": "order-1", "user_id": 123, "buyer_name": "Ana", "username": "ana",
+        "item_id": "f123", "status": "delivered", "method": "saldo",
+        "amount_referral": 10, "created_at": "2026-12-07T10:00:00Z",
+        "item": {"id": "f123", "kind": "file", "title": "Archivo", "filename": "a.zip",
+                 "file_id": "secret-telegram-file-id"},
+    }
+
+    safe = _safe_app_catalog_order(file_order)
+
+    assert safe["item"] == {"id": "f123", "kind": "file", "title": "Archivo", "filename": "a.zip"}
+    assert "user_id" not in safe and "buyer_name" not in safe and "username" not in safe
+    assert "file_id" not in safe["item"]
+    assert _safe_app_catalog_order({"item": {"id": "premium-15", "kind": "premium"}}) is None
 
 
 def test_store_pagination_uses_buttons_without_page_counter(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
-    for number in range(6):
+    for number in range(8):
         bot.store_create_product(f"file-{number}", f"item-{number}.zip", f"Item {number}", 20, 0)
 
     first_page = bot.store_keyboard(123, 0)
@@ -60,11 +114,22 @@ def test_store_pagination_uses_buttons_without_page_counter(monkeypatch, tmp_pat
 def test_store_item_shows_both_payment_choices(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     product_id = bot.store_create_product("telegram-file-id", "asset.zip", "Pack", 99, 12)
+    item = bot.store_get_item(product_id)
 
-    callbacks = [button.callback_data for button in _buttons(bot.store_item_keyboard(bot.store_get_item(product_id)))]
+    callbacks = [button.callback_data for button in _buttons(bot.store_item_keyboard(item))]
+    text = bot.store_item_text(item, 456)
 
     assert f"store:cash:{product_id}" in callbacks
     assert f"store:redeem:{product_id}" in callbacks
+    assert "Canje con referidos: 12$" in text
+
+    no_referral_id = bot.store_create_product("telegram-file-id-2", "free.zip", "Archivo", 99, 0)
+    no_referral = bot.store_get_item(no_referral_id)
+    no_referral_callbacks = [button.callback_data for button in _buttons(bot.store_item_keyboard(no_referral))]
+    no_referral_text = bot.store_item_text(no_referral, 456)
+    assert f"store:redeem:{no_referral_id}" not in no_referral_callbacks
+    assert "Canje con referidos: no" in no_referral_text
+    assert "disponible" in no_referral_text
 
 
 def test_referral_redemption_debits_balance_records_order_and_delivers_file(monkeypatch, tmp_path):
@@ -112,11 +177,26 @@ def test_cash_order_records_buyer_item_method_amount_and_status(monkeypatch, tmp
     assert "<code>321</code>" in notice
 
 
+def test_premium_receipt_notification_uses_premium_review_callbacks(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    monkeypatch.setattr(bot, "store_admin_ids", lambda: [999])
+    order = bot.store_create_cash_order(321, "premium-15", "Luis", "luis")
+    order = bot.store_update_order(order["id"], method="Transfermóvil", status="receipt_received")
+    mock_bot = SimpleNamespace(send_message=AsyncMock(), copy_message=AsyncMock())
+
+    asyncio.run(bot.notify_store_admins(mock_bot, order))
+
+    call = mock_bot.send_message.await_args
+    assert "solicitud de plan premium" in call.kwargs["text"].lower()
+    callbacks = [button.callback_data for button in _buttons(call.kwargs["reply_markup"])]
+    assert callbacks == [f"admin:premium:approve:{order['id']}", f"admin:premium:reject:{order['id']}"]
+
+
 def test_main_and_full_menu_replace_help_button_with_store():
     main = [button for button in _buttons(bot.main_keyboard(456))]
     full = [button for button in _buttons(bot.all_menu_keyboard())]
 
-    assert any(button.callback_data == "store:open" and "Tienda" in button.text for button in main)
+    assert any(button.callback_data == "store:open" and "Catálogo" in button.text for button in main)
     assert any(button.callback_data == "store:open" for button in full)
     assert not any(button.callback_data == "help:0" for button in main + full)
 

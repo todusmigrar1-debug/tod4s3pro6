@@ -198,6 +198,13 @@ public final class MainActivity extends ComponentActivity {
     private ImageView wallpaperImageView;
     private View wallpaperScrim;
     private LinearLayout currentPage;
+    private JSONArray cachedStoreCatalog;
+    private JSONArray cachedStoreOrders;
+    private int cachedStoreBalance;
+    private String cachedStoreToken = "";
+    private int storeLoadGeneration;
+    private boolean viewingStorePage;
+    private String storeReturnFilter = "all";
     private EditText codeInput;
     private EditText phoneInput;
     private EditText pinInput;
@@ -1590,6 +1597,8 @@ public final class MainActivity extends ComponentActivity {
             if (aiChatRequestInFlight) stopAiChatResponse();
             showingAiChat = false;
             showHomeStep(true);
+        } else if (viewingStorePage) {
+            showDashboard(storeReturnFilter, true);
         } else if (!showingLaunchSelector) {
             showHomeStep(true);
         } else {
@@ -2490,11 +2499,25 @@ public final class MainActivity extends ComponentActivity {
 
     private void showStoreStep(boolean animated) {
         if (token == null || token.isEmpty()) { showBotStep(true); return; }
-        LinearLayout page = createStepPage(0, "Tienda", "Productos publicados desde el bot. Usa tu saldo de referidos para canjear.");
+        final String returnFilter = viewingDashboard ? dashboardFilter : "all";
+        storeReturnFilter = returnFilter;
+        showingPlansPage = false;
+        viewingDashboard = false;
+        dashboardItemsBox = null;
+        deliveriesBox = null;
+        final int requestGeneration = ++storeLoadGeneration;
+        final String current = token;
+        LinearLayout page = createStepPage(0, "Catálogo", "Publicaciones exclusivas del administrador. Canjea archivos con tu saldo de referidos.");
+        if (page.getChildAt(0) instanceof LinearLayout) {
+            LinearLayout topBar = (LinearLayout) page.getChildAt(0);
+            if (topBar.getChildCount() > 0 && topBar.getChildAt(0) instanceof Button) {
+                topBar.getChildAt(0).setOnClickListener(v -> showDashboard(returnFilter, true));
+            }
+        }
         Button back = secondaryButton("Volver");
-        back.setOnClickListener(v -> showDashboard("all", true));
+        back.setOnClickListener(v -> showDashboard(returnFilter, true));
         page.addView(back, margin(0, 10, 0, 8));
-        TextView balanceText = text("Cargando saldo y productos…", 16, true);
+        TextView balanceText = text("Cargando saldo y publicaciones…", 16, true);
         page.addView(balanceText, margin(0, 8, 0, 8));
         LinearLayout products = new LinearLayout(this);
         products.setOrientation(LinearLayout.VERTICAL);
@@ -2502,11 +2525,15 @@ public final class MainActivity extends ComponentActivity {
         TextView history = text("Historial: cargando…", 14, false);
         page.addView(history, margin(0, 0, 0, 12));
         showPage(page, animated);
-        final String current = token;
+        viewingStorePage = true;
         history.setOnClickListener(v -> {
             Object id = v.getTag();
             if (id != null) openStoreDownload(String.valueOf(id), current);
         });
+        if (cachedStoreCatalog != null && current.equals(cachedStoreToken)) {
+            renderStoreCatalog(page, balanceText, products, history,
+                    cachedStoreCatalog, cachedStoreOrders, cachedStoreBalance, current);
+        }
         new Thread(() -> {
             try {
                 JSONObject result = request("GET", "/api/app/store/catalog", "", current);
@@ -2514,62 +2541,99 @@ public final class MainActivity extends ComponentActivity {
                 JSONArray orders = result.optJSONArray("orders");
                 int balance = result.optInt("balance", 0);
                 runOnUiThread(() -> {
-                    balanceText.setText("Saldo: " + balance + " · Referidos válidos: " + referralCount
-                            + " · Ganado: " + referralEarned + " · Usado: " + referralSpent);
-                    StringBuilder historyText = new StringBuilder("Historial de compras:\n");
-                    String deliveredId = "";
-                    if (orders == null || orders.length() == 0) historyText.append("Sin compras todavía.");
-                    else for (int j = 0; j < orders.length(); j++) {
-                        JSONObject order = orders.optJSONObject(j);
-                        if (order != null) {
-                            historyText.append("• ").append(order.optString("item_id", "producto"))
-                                    .append(" — ").append(order.optString("status", "pendiente"));
-                            if ("delivered".equals(order.optString("status", ""))) {
-                                deliveredId = order.optString("id", "");
-                                historyText.append(" · toca para abrir");
-                            }
-                            historyText.append("\n");
-                        }
-                    }
-                    history.setText(historyText.toString().trim());
-                    history.setTag(deliveredId.isEmpty() ? null : deliveredId);
-                    products.removeAllViews();
-                    if (catalog == null || catalog.length() == 0) {
-                        products.addView(text("Todavía no hay productos publicados.", 15, false), margin(0, 8, 0, 0));
-                        return;
-                    }
-                    for (int i = 0; i < catalog.length(); i++) {
-                        JSONObject item = catalog.optJSONObject(i);
-                        if (item == null) continue;
-                        String id = item.optString("id", "");
-                        String title = item.optString("title", item.optString("filename", "Producto"));
-                        int cup = item.optInt("price_cup", 0);
-                        int points = item.optInt("referral_price", 0);
-                        LinearLayout row = new LinearLayout(this);
-                        row.setOrientation(LinearLayout.VERTICAL);
-                        row.setPadding(dp(14), dp(12), dp(14), dp(12));
-                        row.setBackground(roundRect(isDarkTheme() ? Color.rgb(35, 27, 35) : Color.WHITE, 16, borderColor()));
-                        row.addView(text(title, 17, true));
-                        String price = (cup > 0 ? cup + " CUP" : "Pago manual") + (points > 0 ? "  ·  " + points + " puntos" : "");
-                        row.addView(text(price, 14, false), margin(0, 4, 0, 4));
-                        LinearLayout actions = new LinearLayout(this);
-                        Button redeem = new Button(this);
-                        redeem.setText("Canjear con saldo");
-                        redeem.setEnabled(points > 0 && balance >= points);
-                        redeem.setOnClickListener(v -> redeemStoreItem(id, current));
-                        actions.addView(redeem, new LinearLayout.LayoutParams(0, -2, 1f));
-                        Button pay = new Button(this);
-                        pay.setText("Pagar CUP");
-                        pay.setOnClickListener(v -> createStoreOrder(id, current));
-                        actions.addView(pay, new LinearLayout.LayoutParams(0, -2, 1f));
-                        row.addView(actions);
-                        products.addView(row, margin(0, 0, 0, 10));
+                    if (!current.equals(token) || requestGeneration != storeLoadGeneration) return;
+                    cachedStoreCatalog = catalog == null ? new JSONArray() : catalog;
+                    cachedStoreOrders = orders == null ? new JSONArray() : orders;
+                    cachedStoreBalance = balance;
+                    cachedStoreToken = current;
+                    if (currentPage == page) {
+                        renderStoreCatalog(page, balanceText, products, history,
+                                cachedStoreCatalog, cachedStoreOrders, cachedStoreBalance, current);
                     }
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> balanceText.setText("No se pudo cargar la tienda. Intenta nuevamente."));
+                runOnUiThread(() -> {
+                    if (currentPage == page && requestGeneration == storeLoadGeneration) {
+                        balanceText.setText(cachedStoreCatalog == null || !current.equals(cachedStoreToken)
+                                ? "No se pudo cargar el Catálogo. Intenta nuevamente."
+                                : "Mostrando datos guardados; no se pudo actualizar el Catálogo.");
+                    }
+                });
             }
         }, "store-catalog").start();
+    }
+
+    private void renderStoreCatalog(LinearLayout page, TextView balanceText, LinearLayout products,
+                                    TextView history, JSONArray catalog, JSONArray orders,
+                                    int balance, String current) {
+        if (currentPage != page) return;
+        balanceText.setText("Saldo: " + balance + " · Referidos válidos: " + referralCount
+                + " · Ganado: " + referralEarned + " · Usado: " + referralSpent);
+        StringBuilder historyText = new StringBuilder("Historial de pedidos de archivos:\n");
+        String deliveredId = "";
+        int fileOrderCount = 0;
+        if (orders != null) for (int j = 0; j < orders.length(); j++) {
+            JSONObject order = orders.optJSONObject(j);
+            JSONObject item = order == null ? null : order.optJSONObject("item");
+            if (item == null || !"file".equals(item.optString("kind", ""))) continue;
+            fileOrderCount++;
+            historyText.append("• ").append(order.optString("item_id", "archivo"))
+                    .append(" — ").append(order.optString("status", "pendiente"));
+            if ("delivered".equals(order.optString("status", ""))) {
+                deliveredId = order.optString("id", "");
+                historyText.append(" · toca para abrir");
+            }
+            historyText.append("\n");
+        }
+        if (fileOrderCount == 0) historyText.append("Sin pedidos de archivos todavía.");
+        history.setText(historyText.toString().trim());
+        history.setTag(deliveredId.isEmpty() ? null : deliveredId);
+        JSONArray fileCatalog = new JSONArray();
+        if (catalog != null) for (int i = 0; i < catalog.length(); i++) {
+            JSONObject item = catalog.optJSONObject(i);
+            if (item != null && "file".equals(item.optString("kind", ""))) fileCatalog.put(item);
+        }
+        products.removeAllViews();
+        if (fileCatalog.length() == 0) {
+            products.addView(text("Todavía no hay archivos publicados por el administrador.", 15, false), margin(0, 8, 0, 0));
+            return;
+        }
+        for (int i = 0; i < fileCatalog.length(); i++) {
+            JSONObject item = fileCatalog.optJSONObject(i);
+            if (item == null || !"file".equals(item.optString("kind", ""))) continue;
+            String id = item.optString("id", "");
+            String title = item.optString("title", item.optString("filename", "Producto"));
+            int cup = item.optInt("price_cup", 0);
+            int referralPrice = item.optInt("referral_price", 0);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            row.setBackground(roundRect(isDarkTheme() ? Color.rgb(35, 27, 35) : Color.WHITE, 16, borderColor()));
+            row.addView(text(title, 17, true));
+            StringBuilder price = new StringBuilder(cup > 0 ? cup + " CUP" : "");
+            if (referralPrice > 0) {
+                if (price.length() > 0) price.append("  ·  ");
+                price.append("Canje con referidos: ").append(referralPrice).append("$");
+            }
+            if (price.length() == 0) price.append("Sin método de compra configurado");
+            row.addView(text(price.toString(), 14, false), margin(0, 4, 0, 4));
+            LinearLayout actions = new LinearLayout(this);
+            if (referralPrice > 0) {
+                Button redeem = new Button(this);
+                redeem.setText("Canjear con referidos");
+                redeem.setEnabled(balance >= referralPrice);
+                redeem.setOnClickListener(v -> redeemStoreItem(id, current));
+                actions.addView(redeem, new LinearLayout.LayoutParams(0, -2, 1f));
+            }
+            if (cup > 0) {
+                Button pay = new Button(this);
+                pay.setText("Pagar CUP");
+                pay.setOnClickListener(v -> createStoreOrder(id, current));
+                actions.addView(pay, new LinearLayout.LayoutParams(0, -2, 1f));
+            }
+            if (actions.getChildCount() > 0) row.addView(actions);
+            products.addView(row, margin(0, 0, 0, 10));
+        }
     }
 
     private void redeemStoreItem(String itemId, String session) {
@@ -2577,7 +2641,7 @@ public final class MainActivity extends ComponentActivity {
             try {
                 JSONObject body = new JSONObject().put("item_id", itemId);
                 JSONObject result = request("POST", "/api/app/store/redeem", body.toString(), session);
-                runOnUiThread(() -> { Toast.makeText(this, "Canje realizado. Saldo: " + result.optInt("balance", 0), Toast.LENGTH_LONG).show(); showStoreStep(false); });
+                runOnUiThread(() -> { Toast.makeText(this, "Canje con referidos realizado. Saldo disponible: " + result.optInt("balance", 0), Toast.LENGTH_LONG).show(); showStoreStep(false); });
             } catch (Exception e) { runOnUiThread(() -> Toast.makeText(this, "No se pudo canjear: " + e.getMessage(), Toast.LENGTH_LONG).show()); }
         }, "store-redeem").start();
     }
@@ -2589,7 +2653,7 @@ public final class MainActivity extends ComponentActivity {
                 JSONObject payment = result.optJSONObject("payment");
                 String message = "Pedido creado. Confirma " + (payment == null ? PAYMENT_CONFIRMATION_NUMBER : payment.optString("number"))
                         + " y tarjeta " + (payment == null ? PAYMENT_CARD_NUMBER : payment.optString("card"));
-                runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("Pago de tienda").setMessage(message)
+                runOnUiThread(() -> new AlertDialog.Builder(this).setTitle("Pago del Catálogo").setMessage(message)
                         .setPositiveButton("Copiar datos", (d, w) -> copyPaymentValue("Datos de pago", PAYMENT_CONFIRMATION_NUMBER + " / " + PAYMENT_CARD_NUMBER))
                         .setNegativeButton("Cerrar", null).show());
             } catch (Exception e) { runOnUiThread(() -> Toast.makeText(this, "No se pudo crear el pedido: " + e.getMessage(), Toast.LENGTH_LONG).show()); }
@@ -2613,6 +2677,8 @@ public final class MainActivity extends ComponentActivity {
 
     private void showDashboard(String filter, boolean animated) {
         if ("tools".equals(filter)) filter = "all";
+        viewingStorePage = false;
+        storeLoadGeneration++;
         boolean alreadyOnDashboard = viewingDashboard && currentPage != null && dashboardItemsBox != null;
         showingPlansPage = false;
         viewingDashboard = true;
@@ -2766,7 +2832,7 @@ public final class MainActivity extends ComponentActivity {
         status.setGravity(Gravity.CENTER);
         status.setTextColor(premiumActive ? Color.rgb(53, 220, 143) : secondaryTextColor());
         identity.addView(status, margin(0, 2, 0, 0));
-        TextView rewards = text("Puntos: " + storeBalance + "   ·   Referidos: " + referralCount, 11, true);
+        TextView rewards = text("Saldo: " + storeBalance + "   ·   Referidos: " + referralCount, 11, true);
         rewards.setGravity(Gravity.CENTER);
         rewards.setTextColor(Color.rgb(255, 211, 107));
         identity.addView(rewards, margin(0, 3, 0, 0));
@@ -2787,7 +2853,7 @@ public final class MainActivity extends ComponentActivity {
                 () -> showDashboard("all", true), 1f);
         addTextTab(tabs, "Descargas", "completed".equals(dashboardFilter),
                 () -> showDashboard("completed", true), 1f);
-        addTextTab(tabs, "Tienda", false,
+        addTextTab(tabs, "Catálogo", false,
                 () -> showStoreStep(true), 1f);
         return tabs;
     }
@@ -4206,7 +4272,7 @@ public final class MainActivity extends ComponentActivity {
         chip.setPadding(dp(9), dp(3), dp(9), dp(3));
         chip.setBackground(roundRect(Color.argb(30, 53, 220, 143), 14, Color.rgb(42, 131, 91)));
         accountText.addView(chip, margin(0, 4, 0, 0));
-        TextView accountRewards = text("Puntos: " + storeBalance + "   ·   Referidos: " + referralCount, 11, true);
+        TextView accountRewards = text("Saldo: " + storeBalance + "   ·   Referidos: " + referralCount, 11, true);
         accountRewards.setTextColor(Color.rgb(255, 211, 107));
         accountText.addView(accountRewards, margin(0, 4, 0, 0));
         LinearLayout.LayoutParams accountTextLayout = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -4233,9 +4299,11 @@ public final class MainActivity extends ComponentActivity {
         drawerScroll.addView(rows, new ScrollView.LayoutParams(-1, -2));
         panel.addView(drawerScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        addDrawerSectionHeader(rows, "Planes y archivos");
+        addDrawerSectionHeader(rows, "Planes Premium");
         addDrawerRow(rows, null, "", "Planes y ofertas", "Ver opciones y precios", () -> showPlansStep(true));
-        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Tienda", "Productos publicados y saldo de referidos", () -> showStoreStep(true));
+        addDrawerSectionHeader(rows, "Catálogo del administrador");
+        if (token != null && !token.isEmpty()) addDrawerRow(rows, null, "", "Catálogo", "Publicaciones exclusivas del administrador", () -> showStoreStep(true));
+        addDrawerSectionHeader(rows, "Archivos y descargas");
         addDrawerRow(rows, null, "", "Archivos de ToDus", "Entregas del bot", () -> showDashboard("all", true));
         addDrawerRow(rows, null, "", "Descargas", "Archivos guardados en el teléfono", () -> showDashboard("completed", true));
 
@@ -7155,6 +7223,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showPage(LinearLayout page, boolean animated) {
+        viewingStorePage = false;
         boolean aiPage = showingAiChat;
         if (!aiPage) {
             appScroll.setFillViewport(showingLaunchSelector);

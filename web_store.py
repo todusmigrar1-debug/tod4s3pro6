@@ -1127,6 +1127,21 @@ def _safe_site_origin(handler: "StoreHandler") -> str:
     return _DEFAULT_ORIGIN
 
 
+def _safe_app_catalog_order(order: object) -> dict | None:
+    """Return a minimized order only when it belongs to a published file."""
+    if not isinstance(order, dict):
+        return None
+    item = order.get("item")
+    if not isinstance(item, dict) or item.get("kind") != "file":
+        return None
+    safe_item = {key: item.get(key) for key in ("id", "kind", "title", "filename") if key in item}
+    return {
+        key: order.get(key)
+        for key in ("id", "item_id", "status", "method", "amount_cup", "amount_referral", "created_at")
+        if key in order
+    } | {"item": safe_item}
+
+
 class StoreHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WEB_ROOT), **kwargs)
@@ -1150,13 +1165,17 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 orders = _STORE_ORDERS(int(identity["user_id"])) if _STORE_ORDERS else []
                 safe = []
                 for item in catalog if isinstance(catalog, list) else []:
-                    if isinstance(item, dict):
+                    if isinstance(item, dict) and item.get("kind") == "file":
                         safe.append({k: item.get(k) for k in (
                             "id", "kind", "title", "filename", "price_cup", "referral_price", "days"
                         ) if k in item})
+                safe_orders = [
+                    safe_order for order in (orders if isinstance(orders, list) else [])
+                    if (safe_order := _safe_app_catalog_order(order))
+                ]
                 self._json_response({"ok": True, "catalog": safe,
                                      "balance": max(0, int(balance or 0)),
-                                     "orders": orders if isinstance(orders, list) else []})
+                                     "orders": safe_orders})
             except Exception:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
             return
@@ -1771,7 +1790,11 @@ class StoreHandler(SimpleHTTPRequestHandler):
                     status = 402 if reason in {"insufficient", "unavailable"} else 409
                     self._json_response({"ok": False, "error": reason, "balance": balance}, status)
                     return
-                self._json_response({"ok": True, "order": order, "balance": balance}, 201)
+                safe_order = _safe_app_catalog_order(order)
+                if not safe_order:
+                    self._json_response({"ok": False, "error": "item_unavailable"}, 409)
+                    return
+                self._json_response({"ok": True, "order": safe_order, "balance": balance}, 201)
                 return
             if _STORE_CASH_ORDER is None:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
@@ -1783,7 +1806,11 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if not order:
                 self._json_response({"ok": False, "error": "item_unavailable"}, 409)
                 return
-            self._json_response({"ok": True, "order": order,
+            safe_order = _safe_app_catalog_order(order)
+            if not safe_order:
+                self._json_response({"ok": False, "error": "item_unavailable"}, 409)
+                return
+            self._json_response({"ok": True, "order": safe_order,
                                  "payment": {"number": "58449084", "card": "9227069995422782"}}, 201)
             return
         if parsed.path == "/api/app/download":

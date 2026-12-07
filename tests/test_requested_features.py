@@ -53,6 +53,10 @@ from bot import (
     start_command,
     set_user_blocked,
     storage_expiry,
+    data_packages_keyboard,
+    data_packages_text,
+    referrals_keyboard,
+    referrals_text,
     task_detail_text,
     task_public_user_label,
     transfer_complete_text,
@@ -263,8 +267,10 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("drawerScroll.setFillViewport(true)", drawer)
         self.assertIn("new PopupWindow(drawerScroll, drawerWidth, drawerHeight, true)", drawer)
         self.assertIn("popup.showAtLocation(appRoot, Gravity.TOP | Gravity.START, dp(12), dp(8))", drawer)
-        self.assertIn('addDrawerSectionHeader(content, "Planes y archivos")', drawer)
-        self.assertIn('addDrawerSectionHeader(content, "Ayuda y soporte")', drawer)
+        self.assertIn('addDrawerSectionHeader(rows, "Planes Premium")', drawer)
+        self.assertIn('addDrawerSectionHeader(rows, "Catálogo del administrador")', drawer)
+        self.assertIn('"Catálogo", "Publicaciones exclusivas del administrador"', drawer)
+        self.assertIn('addDrawerSectionHeader(rows, "Ayuda y soporte")', drawer)
         self.assertIn('label.setSingleLine(true)', source)
         self.assertIn('toDusTab ? "Todo sincronizado" : "Tu lista está limpia"', source)
         self.assertIn('accountPlanShortLabel()', drawer)
@@ -285,6 +291,33 @@ class RequestedFeatureTests(unittest.TestCase):
         notification = source.split("private void refreshBackgroundDownloadNotification", 1)[1].split("private void requestNotificationPermissionIfNeeded", 1)[0]
         self.assertIn("DownloadKeepAliveService.ACTION_UPDATE", notification)
         self.assertIn("DownloadKeepAliveService.EXTRA_PERCENT", notification)
+
+    def test_android_catalog_is_separate_and_filters_only_published_files(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
+        catalog = source.split("private void showStoreStep", 1)[1].split("private void createStoreCashOrder", 1)[0]
+        self.assertIn('createStepPage(0, "Catálogo", "Publicaciones exclusivas del administrador.', catalog)
+        self.assertIn('"file".equals(item.optString("kind", ""))', catalog)
+        self.assertIn('"Historial de pedidos de archivos:', catalog)
+        self.assertIn('"Catálogo", false', source)
+        self.assertIn('"Planes Premium"', source)
+        self.assertNotIn('"Tienda"', catalog)
+
+        store = source.split("private void showStoreStep", 1)[1].split("private void renderStoreCatalog", 1)[0]
+        self.assertIn("viewingDashboard = false", store)
+        self.assertIn("dashboardItemsBox = null", store)
+        self.assertIn("showDashboard(returnFilter, true)", store)
+        self.assertIn("if (currentPage == page)", store)
+        self.assertIn("cachedStoreCatalog", store)
+        self.assertIn("current.equals(cachedStoreToken)", store)
+        self.assertIn("viewingStorePage = true", store)
+        back_handler = source.split("@Override public void onBackPressed()", 1)[1].split("private void applyWallpaperBackground", 1)[0]
+        self.assertIn("else if (viewingStorePage)", back_handler)
+        self.assertIn("showDashboard(storeReturnFilter, true)", back_handler)
+        render = source.split("private void renderStoreCatalog", 1)[1].split("private void redeemStoreItem", 1)[0]
+        self.assertIn('redeem.setText("Canjear con referidos")', render)
+        self.assertIn("if (referralPrice > 0)", render)
+        self.assertNotIn("puntos", render.lower())
 
     def test_android_wallpaper_tracks_selected_theme_and_downloads_run_foreground(self):
         root = Path(__file__).resolve().parents[1]
@@ -621,28 +654,44 @@ class RequestedFeatureTests(unittest.TestCase):
             finally:
                 bot.USERS_DATA_FILE, bot.PLAN_DATA_FILE, bot.USAGE_DATA_FILE = old_paths
 
-    def test_referral_menu_keeps_share_copy_and_all_data_package_actions(self):
-        markup = plans_keyboard(123, "jk_bot")
+    def test_referral_menu_has_no_package_or_plan_purchase_actions(self):
+        markup = referrals_keyboard(123, "jk_bot")
         buttons = all_buttons(markup)
-        package_buttons = [button for button in buttons if button.callback_data and button.callback_data.startswith("data_package:select:")]
-        self.assertEqual(len(package_buttons), 6)
+        self.assertFalse(any(button.callback_data and button.callback_data.startswith("data_package:")
+                             for button in buttons))
+        self.assertFalse(any(button.callback_data and button.callback_data.startswith("store:item:")
+                             for button in buttons))
         self.assertTrue(any(button.copy_text and "ref_123" in button.copy_text.text for button in buttons))
         self.assertTrue(any(button.url and "t.me/share/url" in button.url for button in buttons))
-        self.assertIn("5$", plans_text(123, "jk_bot"))
-        self.assertIn("500 MB — 5$", plans_text(123, "jk_bot"))
-        self.assertIn("20 GB — 200$", plans_text(123, "jk_bot"))
-        self.assertIn("ref_123", plans_text(123, "jk_bot"))
+        referral_copy = referrals_text(123, "jk_bot")
+        self.assertIn("ref_123", referral_copy)
+        self.assertIn("5$", referral_copy)
+        self.assertNotIn("Premium", referral_copy)
+        self.assertNotIn("500 MB", referral_copy)
+
         plan_copy = plans_text(123, "jk_bot")
-        self.assertIn("gratis", plan_copy)
-        self.assertIn("y 5$", plan_copy)
-        creator_packages = [button for button in all_buttons(plans_keyboard(HIDDEN_OWNER_ID))
+        self.assertIn("Premium", plan_copy)
+        self.assertNotIn("500 MB", plan_copy)
+        self.assertNotIn("ref_123", plan_copy)
+        premium_buttons = all_buttons(plans_keyboard(123, "jk_bot"))
+        self.assertTrue(any(button.callback_data == "store:item:premium-15" for button in premium_buttons))
+        self.assertFalse(any(button.callback_data and button.callback_data.startswith("data_package:")
+                             for button in premium_buttons))
+
+        package_copy = data_packages_text(123)
+        self.assertIn("500 MB — 5$", package_copy)
+        self.assertIn("20 GB — 200$", package_copy)
+        package_buttons = [button for button in all_buttons(data_packages_keyboard(123))
+                           if button.callback_data and button.callback_data.startswith("data_package:select:")]
+        self.assertEqual(len(package_buttons), 6)
+        creator_packages = [button for button in all_buttons(data_packages_keyboard(HIDDEN_OWNER_ID))
                             if button.callback_data and button.callback_data.startswith("data_package:")]
         self.assertEqual(creator_packages, [])
         self.assertIn("∞ GB", plans_text(HIDDEN_OWNER_ID))
-        self.assertIn("necesita comprar", plans_text(HIDDEN_OWNER_ID))
+        self.assertNotIn("data_package:", plans_text(HIDDEN_OWNER_ID))
 
     def test_referral_link_uses_valid_html_code_markup(self):
-        text = plans_text(123, "jk_bot")
+        text = referrals_text(123, "jk_bot")
         self.assertIn("<code>https://t.me/jk_bot?start=ref_123</code>", text)
         self.assertNotIn("<pre>", text)
 
@@ -678,7 +727,7 @@ class RequestedFeatureTests(unittest.TestCase):
 
     def test_service_button_opens_service_info(self):
         source = (Path(__file__).resolve().parents[1] / "bot.py").read_text()
-        callback = source.split('if query.data == "service_info":', 1)[1].split('if query.data in {"balance", "plans", "referral:show"}', 1)[0]
+        callback = source.split('if query.data == "service_info":', 1)[1].split('if query.data in {"balance", "referral:show", "referrals:open"}', 1)[0]
         self.assertIn("profile_text(", callback)
         self.assertIn("reply_markup=main_keyboard(user.id)", callback)
         self.assertNotIn("send_service_info_message(", callback)
@@ -732,7 +781,7 @@ class RequestedFeatureTests(unittest.TestCase):
 
     def test_quota_exhausted_offers_package_purchase_and_quota_actions(self):
         buttons = all_buttons(quota_exhausted_keyboard())
-        self.assertIn("balance", [button.callback_data for button in buttons])
+        self.assertIn("data_packages:open", [button.callback_data for button in buttons])
         self.assertIn("my_quota", [button.callback_data for button in buttons])
         self.assertIn("paquete de", quota_exhausted_text())
         self.assertNotIn("reinicia", quota_exhausted_text())
@@ -1292,7 +1341,7 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 bot_module.USERS_DATA_FILE = old_path
 
-    async def test_legacy_purchase_callback_returns_to_referral_menu(self):
+    async def test_legacy_purchase_callback_returns_to_premium_plans(self):
         query_message = SimpleNamespace(edit_text=AsyncMock())
         query = SimpleNamespace(data="plans:cash:vip_medium", answer=AsyncMock(), message=query_message)
         update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(
@@ -1305,9 +1354,10 @@ class MembershipCheckTests(unittest.IsolatedAsyncioTestCase):
         )
         await button_callback(update, context)
         query.answer.assert_awaited_once()
-        self.assertIn("referidos", query_message.edit_text.call_args.args[0])
+        self.assertIn("Planes Premium", query_message.edit_text.call_args.args[0])
         markup = query_message.edit_text.call_args.kwargs["reply_markup"]
-        self.assertTrue(any(button.copy_text for button in all_buttons(markup)))
+        self.assertTrue(any(button.callback_data == "store:item:premium-15"
+                            for button in all_buttons(markup)))
 
 
 class TxtCallbackTests(unittest.IsolatedAsyncioTestCase):

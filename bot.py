@@ -845,8 +845,8 @@ def _store_write(data: dict) -> None:
         raise OSError("store_write_failed")
 
 
-def store_catalog() -> list[dict]:
-    """One combined catalog: Premium offers and administrator-published files."""
+def store_premium_catalog() -> list[dict]:
+    """Premium offers remain available to the dedicated plans screen."""
     with _STORE_LOCK:
         data = _store_read()
         referral_prices = data.get("premium_referral_prices", {})
@@ -858,15 +858,30 @@ def store_catalog() -> list[dict]:
                              str(days), STORE_PREMIUM_REFERRAL_DEFAULTS.get(days, 0)
                          ) or 0))})
             catalog.append(item)
-        products = data.get("products", [])
-        if isinstance(products, list):
-            catalog.extend(dict(item) for item in products
-                           if isinstance(item, dict) and item.get("active", True)
-                           and item.get("file_id") and item.get("id"))
         return catalog
 
 
+def store_catalog() -> list[dict]:
+    """Only active articles/files explicitly published by an administrator."""
+    with _STORE_LOCK:
+        products = _store_read().get("products", [])
+        if not isinstance(products, list):
+            return []
+        return [dict(item) for item in products
+                if isinstance(item, dict) and item.get("active", True)
+                and item.get("kind") == "file" and item.get("file_id") and item.get("id")]
+
+
+def store_all_catalog() -> list[dict]:
+    """Legacy purchase lookup containing Premium offers and published files."""
+    return store_premium_catalog() + store_catalog()
+
+
 def store_get_item(item_id: str) -> dict | None:
+    return next((item for item in store_all_catalog() if str(item.get("id")) == str(item_id)), None)
+
+
+def store_get_catalog_product(item_id: str) -> dict | None:
     return next((item for item in store_catalog() if str(item.get("id")) == str(item_id)), None)
 
 
@@ -955,6 +970,14 @@ def store_create_cash_order(user_id: int, item_id: str, name: str, username: str
         except OSError:
             return None
     return order
+
+
+def store_create_catalog_cash_order(user_id: int, item_id: str, name: str,
+                                   username: str | None) -> dict | None:
+    """App-only order adapter; Premium purchases belong to the plans flow."""
+    if not store_get_catalog_product(item_id):
+        return None
+    return store_create_cash_order(user_id, item_id, name, username)
 
 
 def store_orders_for_user(user_id: int) -> list[dict]:
@@ -1053,6 +1076,14 @@ def store_redeem_with_balance(user_id: int, item_id: str, name: str,
         except (TypeError, ValueError, OSError) as exc:
             log.error("No se pudo canjear en la tienda user=%s (%s)", user_id, type(exc).__name__)
             return False, "storage_error", None, get_user_balance(user_id)
+
+
+def store_redeem_catalog_with_balance(user_id: int, item_id: str, name: str,
+                                      username: str | None) -> tuple[bool, str, dict | None, int]:
+    """App-only redemption adapter that rejects Premium plan IDs."""
+    if not store_get_catalog_product(item_id):
+        return False, "missing", None, get_user_balance(user_id)
+    return store_redeem_with_balance(user_id, item_id, name, username)
 
 
 def referral_link(user_id: int, bot_username: str | None = None) -> str:
@@ -2657,7 +2688,7 @@ def quota_exhausted_text(user_id: int | None = None) -> str:
 
 def quota_exhausted_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [btn("💳 comprar paquete", callback_data="balance"),
+        [btn("💳 comprar paquete", callback_data="data_packages:open"),
          btn("📊 mi cuota", callback_data="my_quota")],
         [btn("🏠 inicio", callback_data="home")],
     ])
@@ -3269,14 +3300,16 @@ def main_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
 
     rows.extend([
         [InlineKeyboardButton(
-            f"💰 Saldo: {get_user_balance(user_id) if user_id is not None else 0}$ · Referidos",
+            f"👥 Referidos · saldo {get_user_balance(user_id) if user_id is not None else 0}$",
             callback_data="balance", style="primary",
         )],
+        [InlineKeyboardButton("👑 Planes Premium", callback_data="plans", style="primary"),
+         InlineKeyboardButton("📦 Paquetes de datos", callback_data="data_packages:open", style="primary")],
         [InlineKeyboardButton("📋 Cola", callback_data="open_queue", style="primary"),
          InlineKeyboardButton("📒 Historial", callback_data="open_history", style="primary")],
         [InlineKeyboardButton("📊 Mi cuota", callback_data="my_quota", style="primary"),
          InlineKeyboardButton("🏆 Usuarios top", callback_data="top:users", style="primary")],
-        [InlineKeyboardButton("🛍️ Tienda", callback_data="store:open", style="primary"),
+        [InlineKeyboardButton("📚 Catálogo", callback_data="store:open", style="primary"),
          InlineKeyboardButton("💬 Soporte", callback_data="support", style="primary")],
     ])
 
@@ -3298,10 +3331,12 @@ def main_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
 def all_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("📥 descargas", callback_data="downloads"),
-         btn("💰 saldo y planes", callback_data="balance")],
+         btn("👥 referidos", callback_data="balance")],
+        [btn("👑 planes Premium", callback_data="plans"),
+         btn("📦 paquetes de datos", callback_data="data_packages:open")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("📜 historial", callback_data="open_history")],
-        [btn("🛍️ tienda", callback_data="store:open"), btn("💬 soporte", callback_data="support")],
+        [btn("📚 catálogo", callback_data="store:open"), btn("💬 soporte", callback_data="support")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
@@ -3312,14 +3347,16 @@ def action_menu_keyboard() -> InlineKeyboardMarkup:
          btn("📜 historial", callback_data="open_history")],
         [btn("📊 mi cuota", callback_data="my_quota"),
          btn("🏆 top", callback_data="top:users")],
-        [btn("💰 saldo y paquetes", callback_data="balance")],
+        [btn("👥 referidos", callback_data="balance"),
+         btn("📦 paquetes de datos", callback_data="data_packages:open")],
+        [btn("👑 planes Premium", callback_data="plans")],
         [btn("🏠 inicio", callback_data="home")],
     ])
 
 
 def payment_details_lines() -> list[str]:
     return [
-        "💳 Datos para pagar Premium:",
+        "💳 Datos para pagar:",
         f"Número a confirmar: {{mono:{PAYMENT_CONFIRMATION_NUMBER}}}",
         f"Tarjeta: {{mono:{PAYMENT_CARD_NUMBER}}}",
         "Después envía el comprobante por este chat.",
@@ -3333,65 +3370,82 @@ def payment_details_keyboard() -> list[list[InlineKeyboardButton]]:
     ]
 
 
-def plans_text(user_id: int, bot_username: str | None = None) -> str:
-    """Muestra primero el plan y consumo, después saldo, paquetes y enlace."""
-    balance = get_user_balance(user_id)
+def referrals_text(user_id: int, bot_username: str | None = None) -> str:
+    """Referral balance and invitation details, without plans or data purchases."""
+    stats = referral_stats(user_id)
     link = referral_link(user_id, bot_username)
-    if is_owner(user_id):
-        lines = [
-            *_active_plan_summary_lines(user_id),
-            "",
-            f"💰 Saldo de referidos: {balance}$",
-            "Tu cuenta Creador conserva los datos ilimitados; no necesita comprar paquetes.",
-            "👥 Cada referido válido te da 5$.",
-            "",
-            *payment_details_lines(),
-            "",
-            f"🔗 Tu enlace copiable:\n{{mono:{link}}}",
-        ]
-    else:
-        lines = [
-            *_active_plan_summary_lines(user_id),
-            "",
-            f"💰 Saldo de referidos: {balance}$",
-            "",
-            "🎁 Recibes 600 MB gratis",
-            "y 5$ de bienvenida.",
-            "Los 600 MB gratuitos se renuevan cada 24 h.",
-            "👥 Cada referido válido te da 5$.",
-            "Los paquetes no vencen y se descuentan al completar transferencias.",
-            "",
-            "📋 Compra con saldo de referidos:",
-            *[f"• {item['name']} — {item['price']}$" for item in DATA_PACKAGES.values()],
-            "",
-            "Premium en la aplicación:",
-            "Descargas sin límite",
-            "Acceso a AiTod4S3",
-            "5 días · 100 CUP o 100$ de saldo",
-            "15 días · 250 CUP",
-            "20 días · 300 CUP",
-            "30 días · 500 CUP",
-            "Activación Premium con el administrador.",
-            "Paquetes con saldo de referidos.",
-            "",
-            *payment_details_lines(),
-            "",
-            f"🔗 Tu enlace copiable:\n{{mono:{link}}}",
-        ]
+    lines = [
+        f"💰 Saldo: {get_user_balance(user_id)}$",
+        f"👥 Referidos válidos: {stats['valid']}",
+        f"🎁 Saldo ganado: {stats['earned']}$",
+        f"↘️ Saldo utilizado: {stats['spent']}$",
+        "",
+        "Cada referido válido te acredita 5$.",
+        "Comparte tu enlace personal para invitar a otras personas:",
+        f"{{mono:{link}}}",
+    ]
     return f"{card('👥 referidos y saldo', lines)}\n\n{BOT_FOOTER}"
 
 
-def plans_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeyboardMarkup:
+def referrals_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeyboardMarkup:
     link = referral_link(user_id, bot_username)
     share_url = "https://t.me/share/url?url=" + quote(link, safe="") + "&text=" + quote(
         "Únete a TodusS3 Bot y recibe 600 MB gratis y 5$ de saldo.", safe=""
     )
-    rows = [
+    return InlineKeyboardMarkup([
         [btn("📤 compartir el bot", url=share_url),
          btn("📋 copiar mi enlace", copy_text=CopyTextButton(text=link))],
-        [btn("👑 Premium 5 días · 100 CUP", callback_data="store:open")],
-        *payment_details_keyboard(),
-    ]
+        [btn("🏠 inicio", callback_data="home")],
+    ])
+
+
+def plans_text(user_id: int, bot_username: str | None = None) -> str:
+    """Dedicated Premium plans page, separate from referrals and published products."""
+    lines = [*_active_plan_summary_lines(user_id), "", "Planes Premium disponibles:"]
+    if is_owner(user_id):
+        lines += ["Tu cuenta Creador ya mantiene acceso ilimitado y no necesita comprar Premium."]
+    else:
+        lines += [
+            *[f"• {item['days']} días · {item['price_cup']} CUP" for item in store_premium_catalog()],
+            "",
+            "Premium incluye descargas sin límite y acceso a AiTod4S3.",
+            "Selecciona una duración para ver sus opciones de compra.",
+            "",
+            *payment_details_lines(),
+        ]
+    return f"{card('👑 planes Premium', lines)}\n\n{BOT_FOOTER}"
+
+
+def plans_keyboard(user_id: int, bot_username: str | None = None) -> InlineKeyboardMarkup:
+    rows = []
+    if not is_owner(user_id):
+        for item in store_premium_catalog():
+            label = f"👑 Premium {item['days']} días · {item['price_cup']} CUP"
+            if item.get("referral_price"):
+                label += f" · {item['referral_price']}$ con referidos"
+            rows.append([btn(label, callback_data=f"store:item:{item['id']}")])
+    rows.append([btn("🏠 inicio", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def data_packages_text(user_id: int) -> str:
+    if is_owner(user_id):
+        lines = [*_active_plan_summary_lines(user_id), "", "Tu plan Creador no necesita paquetes de datos."]
+    else:
+        lines = [
+            f"Saldo disponible: {get_user_balance(user_id)}$",
+            f"Datos disponibles: {data_quota_label(get_remaining_quota(user_id))}",
+            "",
+            "Paquetes adicionales pagados con saldo de referidos:",
+            *[f"• {item['name']} — {item['price']}$" for item in DATA_PACKAGES.values()],
+            "",
+            "Los datos comprados no vencen y se descuentan al completar transferencias.",
+        ]
+    return f"{card('📦 paquetes de datos', lines)}\n\n{BOT_FOOTER}"
+
+
+def data_packages_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = []
     if not is_owner(user_id):
         packages = list(DATA_PACKAGES.items())
         for index in range(0, len(packages), 2):
@@ -3427,20 +3481,16 @@ def data_package_confirmation_text(user_id: int, package_key: str) -> str:
 def data_package_confirmation_keyboard(package_key: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("✅ comprar con saldo", callback_data=f"data_package:confirm:{package_key}")],
-        [btn("⬅️ volver a paquetes", callback_data="balance")],
+        [btn("⬅️ volver a paquetes", callback_data="data_packages:open")],
     ])
 
 
 def store_text(page: int = 0) -> str:
-    """Encabezado visible de la tienda, incluidos los planes Premium publicados."""
-    return card("🛍️ tienda", [
-        "Productos publicados desde el bot.",
-        "Premium disponible:",
-        "• 5 días · 100 CUP o 100$ de saldo",
-        "• 15 días · 250 CUP",
-        "• 20 días · 300 CUP",
-        "• 30 días · 500 CUP",
-        "Selecciona un producto para comprar o canjear.",
+    """Encabezado del Catálogo, separado de los planes Premium."""
+    return card("📚 catálogo", [
+        "Archivos y artículos publicados por el administrador.",
+        "Los planes Premium están en su sección independiente.",
+        "Selecciona una publicación para ver las opciones de compra o canje.",
     ])
 
 
@@ -3457,7 +3507,7 @@ def store_keyboard(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
         referral = int(item.get("referral_price", 0) or 0)
         price_label = f"{cash} CUP" if cash else "ver opciones"
         if referral:
-            price_label += f" · {referral}$"
+            price_label += f" · {referral}$ con referidos"
         rows.append([btn(f"🛍️ {title} · {price_label}", callback_data=f"store:item:{item['id']}")])
     nav = []
     if page > 0:
@@ -3472,7 +3522,8 @@ def store_keyboard(user_id: int, page: int = 0) -> InlineKeyboardMarkup:
 
 def store_item_text(item: dict, user_id: int) -> str:
     title = html.escape(str(item.get("title", "Producto"))[:80], quote=False)
-    lines = [f"Producto: {title}"]
+    is_premium = item.get("kind") == "premium"
+    lines = [f"Plan: {title}" if is_premium else f"Artículo: {title}"]
     if item.get("kind") == "premium":
         days = int(item.get("days", 0))
         lines += ["Descargas sin límite", "Acceso Premium en la APK", f"Duración: {days} días"]
@@ -3481,9 +3532,9 @@ def store_item_text(item: dict, user_id: int) -> str:
         lines.append(f"Archivo: {filename}")
     lines += ["", f"Pago en CUP: {int(item.get('price_cup', 0) or 0)} CUP"]
     referral_price = int(item.get("referral_price", 0) or 0)
-    lines.append(f"Canje con saldo: {referral_price}$" if referral_price else "Canje con saldo: no disponible")
+    lines.append(f"Canje con referidos: {referral_price}$" if referral_price else "Canje con referidos: no disponible")
     lines.append(f"Tu saldo: {get_user_balance(user_id)}$")
-    return f"{card('🧾 detalle del producto', lines)}\n\n{BOT_FOOTER}"
+    return f"{card('🧾 detalle del plan' if is_premium else '🧾 detalle del artículo', lines)}\n\n{BOT_FOOTER}"
 
 
 def store_item_keyboard(item: dict) -> InlineKeyboardMarkup:
@@ -3492,8 +3543,11 @@ def store_item_keyboard(item: dict) -> InlineKeyboardMarkup:
     if int(item.get("price_cup", 0) or 0) > 0:
         rows.append([btn("💳 comprar en CUP", callback_data=f"store:cash:{item_id}")])
     if int(item.get("referral_price", 0) or 0) > 0:
-        rows.append([btn("🎁 canjear saldo", callback_data=f"store:redeem:{item_id}")])
-    rows += [[btn("⬅️ catálogo", callback_data="store:open")]]
+        rows.append([btn("🎁 canjear con referidos", callback_data=f"store:redeem:{item_id}")])
+    if item.get("kind") == "premium":
+        rows += [[btn("⬅️ planes Premium", callback_data="plans")]]
+    else:
+        rows += [[btn("⬅️ Catálogo", callback_data="store:open")]]
     return InlineKeyboardMarkup(rows)
 
 
@@ -3507,10 +3561,9 @@ def store_payment_method_keyboard(order_id: str) -> InlineKeyboardMarkup:
 
 def store_admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [btn("📤 publicar archivo", callback_data="admin:store:add")],
-        [btn("👑 precio Premium en saldo", callback_data="admin:store:premium")],
-        [btn("🗃️ administrar archivos", callback_data="admin:store:products")],
-        [btn("🧾 últimos pedidos", callback_data="admin:store:orders")],
+        [btn("📤 publicar en Catálogo", callback_data="admin:store:add")],
+        [btn("🗃️ administrar publicaciones", callback_data="admin:store:products")],
+        [btn("🧾 pedidos recientes del Catálogo", callback_data="admin:store:orders")],
         [btn("⬅️ panel admin", callback_data="admin:back")],
     ])
 
@@ -3519,26 +3572,48 @@ def store_admin_products_keyboard() -> InlineKeyboardMarkup:
     products = [item for item in store_catalog() if item.get("kind") == "file"][:12]
     rows = [[btn(f"🗑️ retirar · {str(item.get('title', 'Archivo'))[:28]}",
                  callback_data=f"admin:store:archive:{item['id']}")] for item in products]
-    rows.append([btn("⬅️ gestión de tienda", callback_data="admin:store")])
+    rows.append([btn("⬅️ gestión del Catálogo", callback_data="admin:store")])
     return InlineKeyboardMarkup(rows)
 
 
 def store_admin_orders_text() -> str:
     orders = _store_read().get("orders", [])
-    lines = ["Últimos pedidos y canjes registrados.", ""]
-    for order in orders[:12] if isinstance(orders, list) else []:
-        if not isinstance(order, dict):
-            continue
-        lines.append(f"#{order.get('id', '?')} · {str(order.get('item', {}).get('title', 'Producto'))[:34]}")
+    orders = [order for order in orders if isinstance(order, dict)
+              and isinstance(order.get("item"), dict) and order["item"].get("kind") == "file"][:12] \
+        if isinstance(orders, list) else []
+    lines = ["Últimos pedidos y canjes de publicaciones del Catálogo.", ""]
+    for order in orders:
+        item = order.get("item", {})
+        lines.append(f"#{order.get('id', '?')} · {str(item.get('title', 'Archivo'))[:34]}")
         lines.append(f"ID {order.get('user_id', '?')} · {order.get('status', '?')} · {order.get('method') or 'sin método'}")
         if order.get("amount_cup"):
             lines.append(f"{order['amount_cup']} CUP")
         if order.get("amount_referral"):
-            lines.append(f"{order['amount_referral']}$ de saldo")
+            lines.append(f"{order['amount_referral']}$ de referidos")
         lines.append("")
     if len(lines) <= 2:
-        lines.append("Todavía no hay pedidos.")
-    return card("🧾 pedidos de tienda", lines)
+        lines.append("Todavía no hay pedidos del Catálogo.")
+    return card("🧾 pedidos del Catálogo", lines)
+
+
+def premium_admin_orders_text() -> str:
+    orders = _store_read().get("orders", [])
+    orders = [order for order in orders if isinstance(order, dict)
+              and isinstance(order.get("item"), dict) and order["item"].get("kind") == "premium"][:12] \
+        if isinstance(orders, list) else []
+    lines = ["Solicitudes de compra Premium registradas.", ""]
+    for order in orders:
+        item = order.get("item", {})
+        lines.append(f"#{order.get('id', '?')} · {str(item.get('title', 'Premium'))[:34]}")
+        lines.append(f"ID {order.get('user_id', '?')} · {order.get('status', '?')} · {order.get('method') or 'sin método'}")
+        if order.get("amount_cup"):
+            lines.append(f"{order['amount_cup']} CUP")
+        if order.get("amount_referral"):
+            lines.append(f"{order['amount_referral']}$ de referidos")
+        lines.append("")
+    if len(lines) <= 2:
+        lines.append("Todavía no hay solicitudes Premium.")
+    return card("👑 pedidos Premium", lines)
 
 
 def store_admin_ids() -> list[int]:
@@ -3546,21 +3621,24 @@ def store_admin_ids() -> list[int]:
     return sorted(int(value) for value in ids if int(value) > 0)
 
 
-def store_order_notice_text(order: dict, title: str = "🛍️ pedido de tienda") -> str:
+def store_order_notice_text(order: dict, title: str | None = None) -> str:
     item = order.get("item", {}) if isinstance(order.get("item"), dict) else {}
+    is_premium = item.get("kind") == "premium"
+    if title is None:
+        title = "👑 solicitud de plan Premium" if is_premium else "📚 pedido del Catálogo"
     name = html.escape(str(order.get("buyer_name", "Usuario"))[:80], quote=False)
     username = str(order.get("username") or "").strip()
     lines = [
         f"Pedido: {{mono:{order.get('id', '?')}}}",
         f"Comprador: {name}" + (f" (@{html.escape(username, quote=False)})" if username else ""),
         f"ID Telegram: {{mono:{order.get('user_id', '?')}}}",
-        f"Producto: {html.escape(str(item.get('title', 'Producto'))[:80], quote=False)}",
+        f"{'Plan' if is_premium else 'Artículo'}: {html.escape(str(item.get('title', 'Producto'))[:80], quote=False)}",
         f"Método: {html.escape(str(order.get('method') or 'pendiente'), quote=False)}",
     ]
     if order.get("amount_cup"):
         lines.append(f"Importe: {int(order['amount_cup'])} CUP")
     if order.get("amount_referral"):
-        lines.append(f"Canje: {int(order['amount_referral'])}$ de saldo")
+        lines.append(f"Canje con referidos: {int(order['amount_referral'])}$")
     lines += [f"Estado: {html.escape(str(order.get('status', '')), quote=False)}",
               f"Fecha: {str(order.get('created_at', ''))[:19].replace('T', ' ')}"]
     return card(title, lines)
@@ -3569,9 +3647,13 @@ def store_order_notice_text(order: dict, title: str = "🛍️ pedido de tienda"
 async def notify_store_admins(bot_obj, order: dict, *, receipt_message=None) -> None:
     markup = None
     if order.get("status") in {"receipt_received", "delivery_failed"}:
+        is_premium = order.get("item", {}).get("kind") == "premium"
+        action_prefix = "admin:premium" if is_premium else "admin:store"
         markup = InlineKeyboardMarkup([
-            [btn("✅ verificar y entregar", callback_data=f"admin:store:approve:{order['id']}")],
-            [btn("❌ rechazar pedido", callback_data=f"admin:store:reject:{order['id']}")],
+            [btn("✅ verificar y activar" if is_premium else "✅ verificar y entregar",
+                 callback_data=f"{action_prefix}:approve:{order['id']}")],
+            [btn("❌ rechazar solicitud" if is_premium else "❌ rechazar pedido",
+                 callback_data=f"{action_prefix}:reject:{order['id']}")],
         ])
     recipients = store_admin_ids()
     for admin_id in recipients:
@@ -3892,7 +3974,7 @@ def admin_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
          btn("🗂️ historial", callback_data="admin:menu:history")],
         [btn("📊 reportes", callback_data="admin:menu:reports"),
          btn("🛡️ moderación", callback_data="admin:menu:moderation")],
-        [btn("🛍️ tienda", callback_data="admin:store"),
+        [btn("📚 Catálogo", callback_data="admin:store"),
          btn("📢 comunicación", callback_data="admin:menu:comms")],
     ]
     if user_id is not None and is_owner(user_id):
@@ -3991,10 +4073,12 @@ def admin_section_keyboard(section: str) -> InlineKeyboardMarkup:
 
 def admin_premium_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [btn("🧾 pedidos Premium", callback_data="admin:premium:orders")],
         [btn("👑 5 días · 100 cup", callback_data="admin:premium_offer:5")],
         [btn("👑 15 días · 250 cup", callback_data="admin:premium_offer:15")],
         [btn("👑 20 días · 300 cup", callback_data="admin:premium_offer:20")],
         [btn("👑 30 días · 500 cup", callback_data="admin:premium_offer:30")],
+        [btn("💰 precios Premium en saldo", callback_data="admin:premium:prices")],
         [btn("⬅️ volver al panel", callback_data="admin:back")],
     ])
 
@@ -4123,7 +4207,7 @@ HELP_PAGES = [
         "El admin activa el plan tras",
         "verificar el pago.",
         "Compra paquetes con tu saldo",
-        "desde Saldo y planes.",
+        "desde la sección Paquetes de datos.",
     ]),
 ]
 
@@ -6822,7 +6906,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await edit_query_message_text(
             query.message,
             card("💳 pedido en CUP", [
-                f"Producto: {order['item']['title']}",
+                f"{'Plan' if order['item'].get('kind') == 'premium' else 'Artículo'}: {order['item']['title']}",
                 f"Importe: {order['amount_cup']} CUP",
                 "Elige Transfermóvil o saldo móvil.",
                 "Después envía el comprobante en este chat.",
@@ -6851,7 +6935,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             query.message,
             card("🧾 envía el comprobante", [
                 f"Pedido: {order_id}",
-                f"Producto: {order['item']['title']}",
+                f"{'Plan' if order['item'].get('kind') == 'premium' else 'Artículo'}: {order['item']['title']}",
                 f"Pago: {method} · {order['amount_cup']} CUP",
                 *payment_details_lines(),
                 "Luego envía aquí una foto o documento del comprobante.",
@@ -6873,7 +6957,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         store_update_order(order_id, status="cancelled")
         await query.answer(sc("Pedido cancelado"))
-        await edit_query_message_text(query.message, store_text(), reply_markup=store_keyboard(user.id))
+        if order.get("item", {}).get("kind") == "premium":
+            await edit_query_message_text(query.message, plans_text(user.id), reply_markup=plans_keyboard(user.id))
+        else:
+            await edit_query_message_text(query.message, store_text(), reply_markup=store_keyboard(user.id))
         return
     if query.data.startswith("store:redeem:"):
         item_id = query.data.split(":", 2)[2]
@@ -6888,18 +6975,22 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not ok:
             notice = {
                 "insufficient": "No tienes saldo suficiente.",
-                "unavailable": "El canje por saldo no está habilitado para este producto.",
+                "unavailable": "El canje con referidos no está habilitado para este producto.",
                 "missing": "Este producto ya no está disponible.",
             }.get(reason, "No se pudo completar el canje.")
             await query.answer(sc(notice), show_alert=True)
             return
         await query.answer(sc("Canje confirmado"))
+        is_premium = order.get("item", {}).get("kind") == "premium"
         await edit_query_message_text(query.message, card("🎁 canje confirmado", [
-            f"Producto: {order['item']['title']}",
-            f"Descontado: {order['amount_referral']}$ de saldo",
+            f"{'Plan' if is_premium else 'Artículo'}: {order['item']['title']}",
+            f"Descontado: {order['amount_referral']}$ de referidos",
             f"Saldo restante: {new_balance}$",
             "Preparando la entrega…",
-        ]), reply_markup=InlineKeyboardMarkup([[btn("🛍️ tienda", callback_data="store:open")]]))
+        ]), reply_markup=InlineKeyboardMarkup([[
+            btn("👑 volver a Planes" if is_premium else "📚 volver al Catálogo",
+                callback_data="plans" if is_premium else "store:open")
+        ]]))
         success, message = await deliver_store_order(context.bot, order)
         if success:
             schedule_data_backup(context.application, "canje en tienda")
@@ -6907,7 +6998,19 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     # El saldo/planes debe abrirse directamente desde la botonera principal;
     # no debe quedar bloqueado por una comprobación de membresía que falle.
-    if query.data in {"balance", "plans", "referral:show"} or query.data.startswith(("plans:buy", "plans:cash", "plans:confirm:", "plans:purchase:", "plans:unavailable:")):
+    if query.data in {"balance", "referral:show", "referrals:open"}:
+        await query.answer()
+        await edit_query_message_text(query.message,
+            referrals_text(user.id, context.application.bot_data.get("bot_username")),
+            reply_markup=referrals_keyboard(user.id, context.application.bot_data.get("bot_username")),
+        )
+        return
+    if query.data == "data_packages:open":
+        await query.answer()
+        await edit_query_message_text(query.message, data_packages_text(user.id),
+                                      reply_markup=data_packages_keyboard(user.id))
+        return
+    if query.data == "plans" or query.data.startswith(("plans:buy", "plans:cash", "plans:confirm:", "plans:purchase:", "plans:unavailable:")):
         await query.answer()
         await edit_query_message_text(query.message,
             plans_text(user.id, context.application.bot_data.get("bot_username")),
@@ -6937,8 +7040,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 await query.answer(sc("No se pudo completar la compra"), show_alert=True)
             await edit_query_message_text(query.message,
-                plans_text(user.id, context.application.bot_data.get("bot_username")),
-                reply_markup=plans_keyboard(user.id, context.application.bot_data.get("bot_username")),
+                data_packages_text(user.id),
+                reply_markup=data_packages_keyboard(user.id),
             )
             return
         await query.answer(sc("Paquete comprado"))
@@ -6952,7 +7055,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 f"Datos disponibles: {data_quota_label(new_quota)}",
                 "No vence por tiempo; se gasta al transferir.",
             ]) + f"\n\n{BOT_FOOTER}",
-            reply_markup=plans_keyboard(user.id, context.application.bot_data.get("bot_username")),
+            reply_markup=data_packages_keyboard(user.id),
         )
         return
     if not is_owner(user.id) and not await user_has_required_memberships(context.bot, user.id):
@@ -7014,10 +7117,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    if query.data in {"balance", "plans", "referral:show"}:
+    if query.data in {"balance", "referral:show", "referrals:open"}:
         await edit_query_message_text(query.message,
-            plans_text(user.id, context.application.bot_data.get("bot_username")),
-            reply_markup=plans_keyboard(user.id, context.application.bot_data.get("bot_username")),
+            referrals_text(user.id, context.application.bot_data.get("bot_username")),
+            reply_markup=referrals_keyboard(user.id, context.application.bot_data.get("bot_username")),
         )
         return
 
@@ -7031,10 +7134,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             await edit_query_message_text(
                 query.message,
-                card("🛍️ gestión de tienda", [
-                    "Publica archivos con precio en CUP",
-                    "y saldo de referidos al mismo tiempo.",
-                    "Configura el canje de Premium y revisa pedidos.",
+                card("📚 gestión del Catálogo", [
+                    "Publica archivos y artículos",
+                    "con precio en CUP y/o saldo.",
+                    "Las ofertas Premium se administran aparte.",
                     "Los pagos en CUP requieren comprobante.",
                 ]),
                 reply_markup=store_admin_keyboard(),
@@ -7046,7 +7149,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             await edit_query_message_text(
                 query.message,
-                card("📤 publicar archivo", [
+                card("📤 publicar en Catálogo", [
                     "Envía el archivo como documento.",
                     "Después indicarás nombre, precio CUP",
                     "y precio en saldo de referidos.",
@@ -7056,22 +7159,22 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
 
-        if query.data == "admin:store:premium":
+        if query.data in {"admin:store:premium", "admin:premium:prices"}:
             store_data = _store_read()
             referral_prices = store_data.get("premium_referral_prices", {})
-            lines = ["El precio CUP de las ofertas es fijo.", "Configura también un precio en saldo.", "0 desactiva el canje.", ""]
+            lines = ["El precio CUP de las ofertas es fijo.", "Configura también un precio con referidos.", "0 desactiva el canje.", ""]
             for days, offer in STORE_PREMIUM_OFFERS.items():
                 referral = int(referral_prices.get(str(days), 0) or 0)
-                lines.append(f"{days} días · {offer['price_cup']} CUP · {referral}$ de saldo")
+                lines.append(f"{days} días · {offer['price_cup']} CUP · {referral}$ con referidos")
             keyboard = InlineKeyboardMarkup([
-                [btn(f"✏️ {days} días", callback_data=f"admin:store:premium_days:{days}")]
+                [btn(f"✏️ {days} días", callback_data=f"admin:premium:prices_days:{days}")]
                 for days in STORE_PREMIUM_OFFERS
-            ] + [[btn("⬅️ gestión de tienda", callback_data="admin:store")]])
+            ] + [[btn("⬅️ planes Premium", callback_data="admin:premium_menu")]])
             await query.answer()
             await edit_query_message_text(query.message, card("👑 precios Premium", lines), reply_markup=keyboard)
             return
 
-        if query.data.startswith("admin:store:premium_days:"):
+        if query.data.startswith(("admin:store:premium_days:", "admin:premium:prices_days:")):
             try:
                 days = int(query.data.rsplit(":", 1)[-1])
             except ValueError:
@@ -7088,7 +7191,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     "Escribe el precio entero en saldo de referidos.",
                     "Escribe 0 para desactivar el canje.",
                 ]),
-                reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data="admin:store:premium")]]),
+                reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data="admin:premium:prices")]]),
             )
             return
 
@@ -7097,9 +7200,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             await edit_query_message_text(
                 query.message,
-                card("🗃️ archivos publicados", [
-                    f"Archivos activos: {len(products)}",
-                    "Pulsa un botón para retirar un archivo del catálogo.",
+                card("🗃️ publicaciones del Catálogo", [
+                    f"Publicaciones activas: {len(products)}",
+                    "Pulsa un botón para retirar una publicación.",
                     "Los pedidos anteriores conservarán su registro.",
                 ]),
                 reply_markup=store_admin_products_keyboard(),
@@ -7114,7 +7217,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer(sc("Producto retirado") if removed else sc("Producto no disponible"), show_alert=not removed)
             await edit_query_message_text(
                 query.message,
-                card("🗃️ archivos publicados", ["Catálogo actualizado."]),
+                card("🗃️ publicaciones del Catálogo", ["Catálogo actualizado."]),
                 reply_markup=store_admin_products_keyboard(),
             )
             return
@@ -7123,11 +7226,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             await edit_query_message_text(
                 query.message, store_admin_orders_text(),
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ gestión de tienda", callback_data="admin:store")]]),
+                reply_markup=InlineKeyboardMarkup([[btn("⬅️ gestión del Catálogo", callback_data="admin:store")]]),
             )
             return
 
-        if query.data.startswith("admin:store:approve:"):
+        if query.data.startswith(("admin:store:approve:", "admin:premium:approve:")):
             order_id = query.data.rsplit(":", 1)[-1]
             order = store_order(order_id)
             if not order or order.get("status") not in {"receipt_received", "delivery_failed"}:
@@ -7136,15 +7239,19 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer(sc("Verificando y entregando…"))
             success, detail = await deliver_store_order(context.bot, order, actor_id=user.id)
             if success:
-                schedule_data_backup(context.application, "pedido de tienda entregado")
+                schedule_data_backup(context.application, "pedido de Catálogo o Premium entregado")
+            is_premium_order = order.get("item", {}).get("kind") == "premium"
             await edit_query_message_text(
                 query.message,
                 card("✅ pedido entregado" if success else "⚠️ entrega pendiente", [detail, f"Pedido: {order_id}"]),
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ gestión de tienda", callback_data="admin:store")]]),
+                reply_markup=InlineKeyboardMarkup([[
+                    btn("⬅️ planes Premium" if is_premium_order else "⬅️ gestión del Catálogo",
+                        callback_data="admin:premium_menu" if is_premium_order else "admin:store")
+                ]]),
             )
             return
 
-        if query.data.startswith("admin:store:reject:"):
+        if query.data.startswith(("admin:store:reject:", "admin:premium:reject:")):
             order_id = query.data.rsplit(":", 1)[-1]
             order = store_order(order_id)
             if not order or order.get("status") != "receipt_received":
@@ -7164,9 +7271,13 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 pass
             if rejected:
                 await notify_store_admins(context.bot, rejected)
+            is_premium_order = order.get("item", {}).get("kind") == "premium"
             await edit_query_message_text(
                 query.message, card("❌ pedido rechazado", [f"Pedido: {order_id}"]),
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ gestión de tienda", callback_data="admin:store")]]),
+                reply_markup=InlineKeyboardMarkup([[
+                    btn("⬅️ planes Premium" if is_premium_order else "⬅️ gestión del Catálogo",
+                        callback_data="admin:premium_menu" if is_premium_order else "admin:store")
+                ]]),
             )
             return
 
@@ -7487,6 +7598,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     "Todas incluyen descargas sin límite.",
                 ]),
                 reply_markup=admin_premium_keyboard(),
+            )
+            return
+
+        if query.data == "admin:premium:orders":
+            await edit_query_message_text(
+                query.message,
+                premium_admin_orders_text(),
+                reply_markup=InlineKeyboardMarkup([[btn("⬅️ planes Premium", callback_data="admin:premium_menu")]]),
             )
             return
 
@@ -8718,7 +8837,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 )
             except (TypeError, ValueError, OSError):
                 log.exception("No se pudo publicar un producto de tienda")
-                await message.reply_text(sc("No se pudo guardar el producto. Vuelve a iniciarlo desde Tienda."))
+                await message.reply_text(sc("No se pudo guardar el producto. Vuelve a iniciarlo desde Catálogo."))
                 context.user_data.pop("admin_state", None)
                 return
             context.user_data.pop("admin_state", None)
@@ -8729,9 +8848,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     f"Precio CUP: {int(admin_state['price_cup'])} CUP",
                     f"Precio referido: {referral_price}$",
                     f"ID: {{mono:{product_id}}}",
-                    "Ya aparece junto a Premium en la Tienda.",
+                    "Ya aparece en el Catálogo, separado de los planes Premium.",
                 ]),
-                reply_markup=InlineKeyboardMarkup([[btn("🛍️ gestión de tienda", callback_data="admin:store")]]),
+                reply_markup=InlineKeyboardMarkup([[btn("📚 gestión del Catálogo", callback_data="admin:store")]]),
             )
             return
 
@@ -8753,10 +8872,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await message.reply_text(
                 card("✅ precio guardado", [
                     f"Premium · {days} días",
-                    f"Canje: {amount}$ de saldo" if amount else "Canje por saldo desactivado.",
+                    f"Canje con referidos: {amount}$" if amount else "Canje con referidos desactivado.",
                     "El precio CUP se mantiene sin cambios.",
                 ]),
-                reply_markup=InlineKeyboardMarkup([[btn("👑 precios Premium", callback_data="admin:store:premium")]]),
+                reply_markup=InlineKeyboardMarkup([[btn("👑 precios Premium", callback_data="admin:premium:prices")]]),
             )
             return
 
@@ -10441,8 +10560,8 @@ def main() -> None:
             profile_photo_checker=sync_app_profile_photo,
             store_catalog=store_catalog,
             store_balance=get_user_balance,
-            store_cash_order=store_create_cash_order,
-            store_redeem=store_redeem_with_balance,
+            store_cash_order=store_create_catalog_cash_order,
+            store_redeem=store_redeem_catalog_with_balance,
             store_orders=store_orders_for_user,
             store_order=store_order_for_user,
         )

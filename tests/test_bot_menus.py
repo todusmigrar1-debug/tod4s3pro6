@@ -78,7 +78,7 @@ def test_profile_card_shows_account_details_and_main_menu_button(monkeypatch, tm
     assert any(button.text == "👤 Perfil" and button.callback_data == "service_info" for button in buttons)
 
 
-def test_premium_plan_screen_reports_unlimited_usage_and_keeps_offers_and_packages(
+def test_premium_plan_screen_is_separate_from_referrals_and_data_packages(
     monkeypatch, tmp_path
 ):
     _use_temp_storage(monkeypatch, tmp_path)
@@ -98,17 +98,31 @@ def test_premium_plan_screen_reports_unlimited_usage_and_keeps_offers_and_packag
     assert text.index(bot.sc("Plan activo")) < text.index(bot.sc("Transferido:"))
     assert bot.sc("Uso en 24 h: sin límite") in text
     assert bot.sc("0.25 GB") in text
-    for offer in ("15 días · 250 CUP", "20 días · 300 CUP", "30 días · 500 CUP"):
+    for offer in ("5 días · 100 CUP", "15 días · 250 CUP", "20 días · 300 CUP", "30 días · 500 CUP"):
         assert bot.sc(offer) in text
-    assert "500 MB — 5$" in text
-    assert "20 GB — 200$" in text
-    assert "<code>https://t.me/jk_bot?start=ref_456</code>" in text
+    assert "500 MB" not in text
+    assert "ref_456" not in text
     callbacks = [
         button.callback_data
         for row in bot.plans_keyboard(user_id, "jk_bot").inline_keyboard
         for button in row
     ]
-    assert [item for item in callbacks if item and item.startswith("data_package:select:")] == [
+    assert [item for item in callbacks if item and item.startswith("store:item:premium-")] == [
+        "store:item:premium-5",
+        "store:item:premium-15",
+        "store:item:premium-20",
+        "store:item:premium-30",
+    ]
+
+    packages = bot.data_packages_text(user_id)
+    assert "500 MB — 5$" in packages
+    assert "20 GB — 200$" in packages
+    package_callbacks = [
+        button.callback_data
+        for row in bot.data_packages_keyboard(user_id).inline_keyboard
+        for button in row
+    ]
+    assert [item for item in package_callbacks if item and item.startswith("data_package:select:")] == [
         "data_package:select:500mb",
         "data_package:select:1gb",
         "data_package:select:2gb",
@@ -116,6 +130,11 @@ def test_premium_plan_screen_reports_unlimited_usage_and_keeps_offers_and_packag
         "data_package:select:5gb",
         "data_package:select:20gb",
     ]
+
+    referrals = bot.referrals_text(user_id, "jk_bot")
+    assert "<code>https://t.me/jk_bot?start=ref_456</code>" in referrals
+    assert "500 MB" not in referrals
+    assert "Premium" not in referrals
 
 
 def test_download_menu_keeps_source_callbacks_and_explains_todus_delivery():
@@ -158,6 +177,7 @@ def test_main_menu_groups_actions_for_mobile_without_changing_callbacks(monkeypa
         ["downloads"],
         ["app:pair"],
         ["balance"],
+        ["plans", "data_packages:open"],
         ["open_queue", "open_history"],
         ["my_quota", "top:users"],
         ["store:open", "support"],
