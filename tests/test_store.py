@@ -21,7 +21,7 @@ def _buttons(markup):
 
 def test_catalog_contains_only_published_files_and_plans_keep_premium_offers(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
-    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40, description="Descripción de prueba")
     bot.store_set_premium_referral_price(15, 75)
 
     catalog = bot.store_catalog()
@@ -47,7 +47,7 @@ def test_catalog_contains_only_published_files_and_plans_keep_premium_offers(mon
 
 def test_admin_order_histories_keep_catalog_and_premium_separate(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
-    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
+    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40, description="Descripción de prueba")
     bot.store_create_cash_order(123, "premium-15", "Ana", "ana")
     bot.store_create_cash_order(456, product_id, "Luis", "luis")
 
@@ -66,7 +66,10 @@ def test_admin_order_histories_keep_catalog_and_premium_separate(monkeypatch, tm
 
 def test_app_order_adapters_reject_premium_ids_but_bot_plan_orders_still_work(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
-    product_id = bot.store_create_product("telegram-file-id", "book.pdf", "Guía digital", 250, 40)
+    product_id = bot.store_create_product(
+        "telegram-file-id", "book.pdf", "Guía digital", 250, 40,
+        description="Descripción de prueba", visible_en_app=True,
+    )
 
     assert bot.store_get_catalog_product("premium-5") is None
     assert bot.store_create_catalog_cash_order(123, "premium-5", "Ana", "ana") is None
@@ -75,7 +78,7 @@ def test_app_order_adapters_reject_premium_ids_but_bot_plan_orders_still_work(mo
     )
     assert (ok, reason, order) == (False, "missing", None)
     assert bot.store_create_catalog_cash_order(123, product_id, "Ana", "ana")["item"]["kind"] == "file"
-    assert bot.store_create_cash_order(123, "premium-5", "Ana", "ana")["item"]["kind"] == "premium"
+    assert bot.store_create_cash_order(456, "premium-5", "Ana", "ana")["item"]["kind"] == "premium"
 
 
 def test_mobile_catalog_order_serialization_excludes_premium_and_private_file_data():
@@ -98,7 +101,7 @@ def test_mobile_catalog_order_serialization_excludes_premium_and_private_file_da
 def test_store_pagination_uses_buttons_without_page_counter(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
     for number in range(8):
-        bot.store_create_product(f"file-{number}", f"item-{number}.zip", f"Item {number}", 20, 0)
+        bot.store_create_product(f"file-{number}", f"item-{number}.zip", f"Item {number}", 20, 0, description="Descripción de prueba")
 
     first_page = bot.store_keyboard(123, 0)
     last_page = bot.store_keyboard(123, 1)
@@ -113,7 +116,7 @@ def test_store_pagination_uses_buttons_without_page_counter(monkeypatch, tmp_pat
 
 def test_store_item_shows_both_payment_choices(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
-    product_id = bot.store_create_product("telegram-file-id", "asset.zip", "Pack", 99, 12)
+    product_id = bot.store_create_product("telegram-file-id", "asset.zip", "Pack", 99, 12, description="Descripción de prueba")
     item = bot.store_get_item(product_id)
 
     callbacks = [button.callback_data for button in _buttons(bot.store_item_keyboard(item))]
@@ -123,7 +126,7 @@ def test_store_item_shows_both_payment_choices(monkeypatch, tmp_path):
     assert f"store:redeem:{product_id}" in callbacks
     assert "Canje con referidos: 12$" in text
 
-    no_referral_id = bot.store_create_product("telegram-file-id-2", "free.zip", "Archivo", 99, 0)
+    no_referral_id = bot.store_create_product("telegram-file-id-2", "free.zip", "Archivo", 99, 0, description="Descripción de prueba")
     no_referral = bot.store_get_item(no_referral_id)
     no_referral_callbacks = [button.callback_data for button in _buttons(bot.store_item_keyboard(no_referral))]
     no_referral_text = bot.store_item_text(no_referral, 456)
@@ -136,7 +139,7 @@ def test_referral_redemption_debits_balance_records_order_and_delivers_file(monk
     _use_store_files(monkeypatch, tmp_path)
     user_id = 987654
     bot._save_json(bot.USERS_DATA_FILE, {"users": {str(user_id): {"balance": 80}}})
-    product_id = bot.store_create_product("telegram-file-id", "guide.pdf", "Guía", 200, 30)
+    product_id = bot.store_create_product("telegram-file-id", "guide.pdf", "Guía", 200, 30, description="Descripción de prueba")
 
     ok, reason, order, balance = bot.store_redeem_with_balance(user_id, product_id, "Ana", "ana")
 
@@ -158,9 +161,82 @@ def test_referral_redemption_debits_balance_records_order_and_delivers_file(monk
     assert mock_bot.send_message.await_count >= 1
 
 
+def test_app_product_hidden_in_bot_can_be_redeemed_only_from_app(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    user_id = 222
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(user_id): {"balance": 70}}})
+    product_id = bot.store_create_product(
+        "private-file-id", "app.zip", "Solo APK", 150, 35,
+        description="Visible únicamente en la app", visible_en_bot=False, visible_en_app=True,
+    )
+
+    assert bot.store_get_catalog_product(product_id) is None
+    assert bot.store_get_app_product(product_id)["id"] == product_id
+    ok, reason, order, balance = bot.store_redeem_catalog_with_balance(
+        user_id, product_id, "Ana", "ana", "a" * 32,
+    )
+
+    assert (ok, reason, balance) == (True, "ok", 35)
+    assert order["item"]["id"] == product_id
+    assert bot.get_user_balance(user_id) == 35
+
+
+def test_mobile_redemption_request_id_is_idempotent_and_other_pending_order_is_blocked(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    user_id = 333
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {str(user_id): {"balance": 90}}})
+    product_id = bot.store_create_product(
+        "file-id", "item.zip", "Idempotente", 100, 30, description="Descripción",
+        visible_en_app=True,
+    )
+    request_id = "b" * 32
+
+    first = bot.store_redeem_catalog_with_balance(user_id, product_id, "Luis", "luis", request_id)
+    retry = bot.store_redeem_catalog_with_balance(user_id, product_id, "Luis", "luis", request_id)
+    another = bot.store_redeem_catalog_with_balance(user_id, product_id, "Luis", "luis", "c" * 32)
+
+    assert (first[0], first[1], first[3]) == (True, "ok", 60)
+    assert (retry[0], retry[1], retry[2]["id"], retry[3]) == (True, "duplicate", first[2]["id"], 60)
+    assert (another[0], another[1], another[3]) == (False, "pending", 60)
+    assert len(bot.store_orders_for_user(user_id)) == 1
+    assert len(bot._load_json(bot.USERS_DATA_FILE)["balance_movements"]) == 1
+
+
+def test_delivery_claim_prevents_two_concurrent_telegram_sends(monkeypatch, tmp_path):
+    _use_store_files(monkeypatch, tmp_path)
+    bot._save_json(bot.USERS_DATA_FILE, {"users": {"987": {"balance": 100}}})
+    product_id = bot.store_create_product(
+        "telegram-file-id", "guide.pdf", "Guía", 200, 30, description="Descripción",
+    )
+    _ok, _reason, order, _balance = bot.store_redeem_with_balance(987, product_id, "Ana", "ana")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_send_document(**_kwargs):
+        started.set()
+        await release.wait()
+
+    mock_bot = SimpleNamespace(send_document=AsyncMock(side_effect=slow_send_document), send_message=AsyncMock())
+    monkeypatch.setattr(bot, "notify_store_admins", AsyncMock())
+
+    async def run_deliveries():
+        first = asyncio.create_task(bot.deliver_store_order(mock_bot, order))
+        await started.wait()
+        second = await bot.deliver_store_order(mock_bot, order)
+        release.set()
+        return await first, second
+
+    first, second = asyncio.run(run_deliveries())
+
+    assert first[0] is True
+    assert second[0] is False
+    mock_bot.send_document.assert_awaited_once()
+    assert bot.store_order(order["id"])["status"] == "delivered"
+
+
 def test_cash_order_records_buyer_item_method_amount_and_status(monkeypatch, tmp_path):
     _use_store_files(monkeypatch, tmp_path)
-    product_id = bot.store_create_product("telegram-file-id", "movie.mp4", "Vídeo", 300, 50)
+    product_id = bot.store_create_product("telegram-file-id", "movie.mp4", "Vídeo", 300, 50, description="Descripción de prueba")
 
     order = bot.store_create_cash_order(321, product_id, "Luis", "luis")
     order = bot.store_update_order(order["id"], method="Transfermóvil", status="receipt_received")
@@ -221,17 +297,35 @@ class StoreHandlerTests(unittest.IsolatedAsyncioTestCase):
                 photo=None, chat_id=user.id, message_id=1, reply_text=AsyncMock(), text="",
             )
             update = SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=message)
+            application = SimpleNamespace(bot_data={"allowed_users": {12345}})
             context = SimpleNamespace(user_data={"admin_state": {"step": "store_file"}},
-                                      application=SimpleNamespace(bot_data={}), bot=SimpleNamespace())
+                                      application=application, bot=SimpleNamespace())
 
             await bot.handle_media(update, context)
             self.assertEqual(context.user_data["admin_state"]["step"], "store_name")
-            for value in ("Guía", "250", "40"):
+            for value in ("Guía", "Descripción real del producto"):
                 message.text = value
                 await bot.handle_text(update, context)
 
+            async def click(callback_data):
+                callback_message = SimpleNamespace(edit_text=AsyncMock())
+                query = SimpleNamespace(data=callback_data, answer=AsyncMock(), message=callback_message)
+                callback_update = SimpleNamespace(
+                    callback_query=query, effective_user=user, effective_message=callback_message,
+                    effective_chat=chat,
+                )
+                await bot.button_callback(callback_update, context)
+
+            await click("admin:store:new_category:otro")
+            for value in ("250", "40"):
+                message.text = value
+                await bot.handle_text(update, context)
+            await click("admin:store:new_photo:no")
+
             item = next(item for item in bot.store_catalog() if item["title"] == "Guía")
             self.assertEqual((item["price_cup"], item["referral_price"]), (250, 40))
+            self.assertEqual(item["description"], "Descripción real del producto")
+            self.assertEqual(item["category"], "otro")
             self.assertIsNone(context.user_data.get("admin_state"))
             backup.assert_called_once()
 
@@ -242,7 +336,7 @@ class StoreHandlerTests(unittest.IsolatedAsyncioTestCase):
             USERS_DATA_FILE=f"{directory}/users.json",
             PLAN_DATA_FILE=f"{directory}/plans.json",
         ):
-            product_id = bot.store_create_product("tg-product", "book.pdf", "Libro", 100, 20)
+            product_id = bot.store_create_product("tg-product", "book.pdf", "Libro", 100, 20, description="Descripción de prueba")
             order = bot.store_create_cash_order(7654321, product_id, "Cliente", "cliente")
             bot.store_update_order(order["id"], method="Transfermóvil", status="awaiting_receipt")
             user = SimpleNamespace(id=7654321, full_name="Cliente", first_name="Cliente", username="cliente")

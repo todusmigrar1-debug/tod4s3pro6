@@ -39,11 +39,15 @@ _APP_TASK_BRIDGE: Callable[[str, int, dict], tuple[dict, int]] | None = None
 _APP_BACKUP_NOTIFIER: Callable[[str], None] | None = None
 _APP_UPDATE_BAN_NOTIFIER: Callable[[dict], None] | None = None
 _STORE_CATALOG: Callable[[], list[dict]] | None = None
+_STORE_APP_CATALOG: Callable[[], list[dict]] | None = None
 _STORE_BALANCE: Callable[[int], int] | None = None
-_STORE_CASH_ORDER: Callable[[int, str, str, str | None], dict | None] | None = None
-_STORE_REDEEM: Callable[[int, str, str, str | None], tuple[bool, str, dict | None, int]] | None = None
+_STORE_CASH_ORDER: Callable[[int, str, str, str | None, str], dict | None] | None = None
+_STORE_REDEEM: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None
+_STORE_CASH_ORDER_NOTIFIER: Callable[[dict], bool] | None = None
+_STORE_DELIVER_ORDER: Callable[[dict], bool] | None = None
 _STORE_ORDERS: Callable[[int], list[dict]] | None = None
 _STORE_ORDER: Callable[[int, str], dict | None] | None = None
+_REFERRAL_LINK_CHECKER: Callable[[int], str] | None = None
 _STORE_DOWNLOAD_KEYS: dict[str, tuple[int, str, float]] = {}
 _APP_TASK_BRIDGE_LOCK = Lock()
 _AI_RATE_LOCK = Lock()
@@ -66,6 +70,19 @@ _AI_ACCOUNT_REQUESTS: dict[str, list[float]] = {}
 _AI_ACCOUNT_DAILY_REQUESTS: dict[str, list[float]] = {}
 _AI_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 _AI_REGISTER_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def configure_store_runtime(
+    *,
+    deliver_order: Callable[[dict], bool] | None = None,
+    cash_order_notifier: Callable[[dict], bool] | None = None,
+    referral_link_checker: Callable[[int], str] | None = None,
+) -> None:
+    """Attach store operations to the running bot loop after the HTTP server starts."""
+    global _STORE_DELIVER_ORDER, _STORE_CASH_ORDER_NOTIFIER, _REFERRAL_LINK_CHECKER
+    _STORE_DELIVER_ORDER = deliver_order
+    _STORE_CASH_ORDER_NOTIFIER = cash_order_notifier
+    _REFERRAL_LINK_CHECKER = referral_link_checker
 
 
 class _AIClientStreamDisconnected(Exception):
@@ -1127,6 +1144,26 @@ def _safe_site_origin(handler: "StoreHandler") -> str:
     return _DEFAULT_ORIGIN
 
 
+def _telegram_file_bytes(file_id: str, max_bytes: int) -> tuple[bytes, str]:
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not bot_token or not file_id:
+        raise ValueError("telegram_file_unavailable")
+    api = "https://api.telegram.org/bot" + bot_token + "/getFile?file_id=" + quote(file_id, safe="")
+    with urllib.request.urlopen(api, timeout=20) as response:
+        file_data = json.loads(response.read())
+    file_path = str((file_data.get("result") or {}).get("file_path", ""))
+    if (not re.fullmatch(r"[A-Za-z0-9_./-]{1,512}", file_path)
+            or ".." in file_path.split("/")):
+        raise ValueError("invalid_file_path")
+    with urllib.request.urlopen("https://api.telegram.org/file/bot" + bot_token + "/" + file_path,
+                                timeout=30) as response:
+        data = response.read(max_bytes + 1)
+    if not data or len(data) > max_bytes:
+        raise ValueError("telegram_file_too_large")
+    content_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+    return data, content_type
+
+
 def _safe_app_catalog_order(order: object) -> dict | None:
     """Return a minimized order only when it belongs to a published file."""
     if not isinstance(order, dict):
@@ -1156,28 +1193,90 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if error:
                 self._json_response(error, status)
                 return
-            if _STORE_CATALOG is None:
+            catalog_checker = _STORE_APP_CATALOG or _STORE_CATALOG
+            if catalog_checker is None:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
                 return
             try:
-                catalog = _STORE_CATALOG()
+                catalog = catalog_checker()
                 balance = _STORE_BALANCE(int(identity["user_id"])) if _STORE_BALANCE else 0
                 orders = _STORE_ORDERS(int(identity["user_id"])) if _STORE_ORDERS else []
+                profile = _PROFILE_CHECKER(int(identity["user_id"])) if _PROFILE_CHECKER else {}
+                profile = profile if isinstance(profile, dict) else {}
                 safe = []
                 for item in catalog if isinstance(catalog, list) else []:
-                    if isinstance(item, dict) and item.get("kind") == "file":
-                        safe.append({k: item.get(k) for k in (
-                            "id", "kind", "title", "filename", "price_cup", "referral_price", "days"
-                        ) if k in item})
+                    if (not isinstance(item, dict) or item.get("kind") != "file"
+                            or item.get("active", True) is False
+                            or item.get("visible_en_app") is not True
+                            or not item.get("file_id") or not item.get("id")):
+                        continue
+                    category = str(item.get("category", "otro")).strip().lower()
+                    if category not in {"premium", "vip", "otro"}:
+                        category = "otro"
+                    try:
+                        cup = max(0, int(item.get("price_cup", 0) or 0))
+                        referral = max(0, int(item.get("referral_price", 0) or 0))
+                    except (TypeError, ValueError):
+                        continue
+                    safe.append({
+                        "id": str(item["id"])[:80], "kind": "file",
+                        "title": str(item.get("title", "Producto"))[:80],
+                        "description": str(item.get("description", ""))[:1200],
+                        "category": category, "price_cup": cup,
+                        "referral_price": referral,
+                        "photo_available": bool(item.get("photo_file_id")),
+                        "popular": item.get("popular") is True,
+                    })
                 safe_orders = [
                     safe_order for order in (orders if isinstance(orders, list) else [])
                     if (safe_order := _safe_app_catalog_order(order))
                 ]
+                metrics = {}
+                for key in ("referrals", "referral_earned", "referral_spent"):
+                    value = profile.get(key)
+                    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                        metrics[key] = value
                 self._json_response({"ok": True, "catalog": safe,
                                      "balance": max(0, int(balance or 0)),
-                                     "orders": safe_orders})
+                                     "orders": safe_orders, **metrics})
             except Exception:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
+            return
+        if path == "/api/app/store/photo":
+            authorization = self.headers.get("Authorization", "")
+            token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            identity, error, status = _authorize_app_token(token)
+            if error:
+                self._json_response(error, status)
+                return
+            query = parse_qs(urlsplit(self.path).query)
+            product_id = str((query.get("product_id") or [""])[0]).strip()
+            catalog_checker = _STORE_APP_CATALOG or _STORE_CATALOG
+            if not product_id or len(product_id) > 80 or catalog_checker is None:
+                self._json_response({"ok": False, "error": "product_photo_not_found"}, 404)
+                return
+            try:
+                catalog = catalog_checker()
+                item = next((row for row in catalog if isinstance(row, dict)
+                             and str(row.get("id", "")) == product_id
+                             and row.get("active", True) is not False
+                             and row.get("visible_en_app") is True), None)
+                file_id = str((item or {}).get("photo_file_id", "")).strip()
+                if not file_id:
+                    self._json_response({"ok": False, "error": "product_photo_not_found"}, 404)
+                    return
+                image, content_type = _telegram_file_bytes(file_id, 4 * 1024 * 1024)
+                if not content_type.startswith("image/"):
+                    self._json_response({"ok": False, "error": "invalid_product_photo"}, 415)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Content-Length", str(len(image)))
+                self.end_headers()
+                self.wfile.write(image)
+            except Exception:
+                self._json_response({"ok": False, "error": "product_photo_unavailable"}, 503)
             return
         if path == "/api/app/store/download":
             authorization = self.headers.get("Authorization", "")
@@ -1320,6 +1419,13 @@ class StoreHandler(SimpleHTTPRequestHandler):
                 value = profile.get(key)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     payload[key] = value
+            if _REFERRAL_LINK_CHECKER is not None:
+                try:
+                    referral_url = str(_REFERRAL_LINK_CHECKER(user_id) or "")
+                    if re.fullmatch(r"https://t\.me/[A-Za-z0-9_]{5,32}\?start=ref_[1-9][0-9]{0,19}", referral_url):
+                        payload["referral_link"] = referral_url
+                except Exception:
+                    pass
             quota = profile.get("quota")
             if isinstance(quota, dict):
                 limit = quota.get("limit_bytes")
@@ -1774,15 +1880,21 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if not item_id or len(item_id) > 80:
                 self._json_response({"ok": False, "error": "invalid_item"}, 400)
                 return
+            request_id = str(body.get("request_id", "")).strip().lower()
+            if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+                self._json_response({"ok": False, "error": "invalid_request_id"}, 400)
+                return
             user_id = int(identity["user_id"])
             name = str(body.get("name", "Usuario"))[:80]
             username = str(body.get("username", ""))[:64]
             if parsed.path == "/api/app/store/redeem":
-                if _STORE_REDEEM is None:
+                if _STORE_REDEEM is None or _STORE_DELIVER_ORDER is None:
                     self._json_response({"ok": False, "error": "store_unavailable"}, 503)
                     return
                 try:
-                    ok, reason, order, balance = _STORE_REDEEM(user_id, item_id, name, username)
+                    ok, reason, order, balance = _STORE_REDEEM(
+                        user_id, item_id, name, username, request_id
+                    )
                 except Exception:
                     self._json_response({"ok": False, "error": "store_unavailable"}, 503)
                     return
@@ -1790,19 +1902,35 @@ class StoreHandler(SimpleHTTPRequestHandler):
                     status = 402 if reason in {"insufficient", "unavailable"} else 409
                     self._json_response({"ok": False, "error": reason, "balance": balance}, status)
                     return
+                delivered = isinstance(order, dict) and order.get("status") == "delivered"
+                if (not delivered and _STORE_DELIVER_ORDER is not None
+                        and isinstance(order, dict) and order.get("status") == "processing"):
+                    try:
+                        delivered = bool(_STORE_DELIVER_ORDER(order))
+                    except Exception:
+                        delivered = False
+                if _STORE_ORDER is not None and isinstance(order, dict) and order.get("id"):
+                    try:
+                        order = _STORE_ORDER(user_id, str(order["id"])) or order
+                    except Exception:
+                        pass
                 safe_order = _safe_app_catalog_order(order)
                 if not safe_order:
                     self._json_response({"ok": False, "error": "item_unavailable"}, 409)
                     return
-                self._json_response({"ok": True, "order": safe_order, "balance": balance}, 201)
+                self._json_response({"ok": True, "order": safe_order, "balance": balance,
+                                     "delivered": delivered}, 201)
                 return
-            if _STORE_CASH_ORDER is None:
+            if _STORE_CASH_ORDER is None or _STORE_CASH_ORDER_NOTIFIER is None:
                 self._json_response({"ok": False, "error": "store_unavailable"}, 503)
                 return
             try:
-                order = _STORE_CASH_ORDER(user_id, item_id, name, username)
+                order = _STORE_CASH_ORDER(user_id, item_id, name, username, request_id)
             except Exception:
                 order = None
+            if isinstance(order, dict) and order.get("_pending") is True:
+                self._json_response({"ok": False, "error": "pending"}, 409)
+                return
             if not order:
                 self._json_response({"ok": False, "error": "item_unavailable"}, 409)
                 return
@@ -1810,8 +1938,13 @@ class StoreHandler(SimpleHTTPRequestHandler):
             if not safe_order:
                 self._json_response({"ok": False, "error": "item_unavailable"}, 409)
                 return
+            try:
+                notified = bool(_STORE_CASH_ORDER_NOTIFIER(order))
+            except Exception:
+                notified = False
             self._json_response({"ok": True, "order": safe_order,
-                                 "payment": {"number": "58449084", "card": "9227069995422782"}}, 201)
+                                 "payment": {"number": "58449084", "card": "9227069995422782"},
+                                 "notified": notified}, 201)
             return
         if parsed.path == "/api/app/download":
             payload, status = _dispatch_app_task(token, "enqueue", body)
@@ -1930,21 +2063,28 @@ def start_store_server(
     profile_photo_checker: Callable[[int], bytes | None] | None = None,
     store_catalog: Callable[[], list[dict]] | None = None,
     store_balance: Callable[[int], int] | None = None,
-    store_cash_order: Callable[[int, str, str, str | None], dict | None] | None = None,
-    store_redeem: Callable[[int, str, str, str | None], tuple[bool, str, dict | None, int]] | None = None,
+    store_cash_order: Callable[[int, str, str, str | None, str], dict | None] | None = None,
+    store_redeem: Callable[[int, str, str, str | None, str], tuple[bool, str, dict | None, int]] | None = None,
     store_orders: Callable[[int], list[dict]] | None = None,
     store_order: Callable[[int, str], dict | None] | None = None,
+    store_app_catalog: Callable[[], list[dict]] | None = None,
+    store_deliver_order: Callable[[dict], bool] | None = None,
+    referral_link_checker: Callable[[int], str] | None = None,
 ) -> Thread:
     global _PROFILE_CHECKER, _PROFILE_PHOTO_CHECKER, _STORE_CATALOG, _STORE_BALANCE
-    global _STORE_CASH_ORDER, _STORE_REDEEM, _STORE_ORDERS, _STORE_ORDER
+    global _STORE_APP_CATALOG, _STORE_CASH_ORDER, _STORE_REDEEM, _STORE_DELIVER_ORDER
+    global _STORE_ORDERS, _STORE_ORDER, _REFERRAL_LINK_CHECKER
     _PROFILE_CHECKER = profile_checker
     _PROFILE_PHOTO_CHECKER = profile_photo_checker
     _STORE_CATALOG = store_catalog
+    _STORE_APP_CATALOG = store_app_catalog
     _STORE_BALANCE = store_balance
     _STORE_CASH_ORDER = store_cash_order
     _STORE_REDEEM = store_redeem
+    _STORE_DELIVER_ORDER = store_deliver_order
     _STORE_ORDERS = store_orders
     _STORE_ORDER = store_order
+    _REFERRAL_LINK_CHECKER = referral_link_checker
     port = int(os.getenv("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), StoreHandler)
     thread = Thread(target=server.serve_forever, name="todus-store-http", daemon=True)

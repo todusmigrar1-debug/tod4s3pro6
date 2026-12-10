@@ -296,17 +296,18 @@ class RequestedFeatureTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1]
                   / "sync-app/app/src/main/java/com/tod4s3/sync/MainActivity.java").read_text()
         catalog = source.split("private void showStoreStep", 1)[1].split("private void createStoreCashOrder", 1)[0]
-        self.assertIn('createStepPage(0, "Catálogo", "Publicaciones exclusivas del administrador.', catalog)
-        self.assertIn('"file".equals(item.optString("kind", ""))', catalog)
-        self.assertIn('"Historial de pedidos de archivos:', catalog)
-        self.assertIn('"Catálogo", false', source)
+        self.assertIn('createStepPage(0, "Tienda",', catalog)
+        self.assertIn('"Publicaciones exclusivas del administrador.', catalog)
+        self.assertIn('!isStoreFileProduct(item)', catalog)
+        self.assertIn('isDataStoreCategory(item.optString("category", ""))', catalog)
+        self.assertNotIn('"Historial de pedidos de archivos:', catalog)
+        self.assertIn('addTextTab(tabs, "Tienda", false', source)
         self.assertIn('"Planes Premium"', source)
-        self.assertNotIn('"Tienda"', catalog)
 
         store = source.split("private void showStoreStep", 1)[1].split("private void renderStoreCatalog", 1)[0]
         self.assertIn("viewingDashboard = false", store)
         self.assertIn("dashboardItemsBox = null", store)
-        self.assertIn("showDashboard(returnFilter, true)", store)
+        self.assertIn("showDashboard(storeReturnFilter, true)", store)
         self.assertIn("if (currentPage == page)", store)
         self.assertIn("cachedStoreCatalog", store)
         self.assertIn("current.equals(cachedStoreToken)", store)
@@ -315,8 +316,8 @@ class RequestedFeatureTests(unittest.TestCase):
         self.assertIn("else if (viewingStorePage)", back_handler)
         self.assertIn("showDashboard(storeReturnFilter, true)", back_handler)
         render = source.split("private void renderStoreCatalog", 1)[1].split("private void redeemStoreItem", 1)[0]
-        self.assertIn('redeem.setText("Canjear con referidos")', render)
-        self.assertIn("if (referralPrice > 0)", render)
+        self.assertIn('secondaryButton("Canjear")', render)
+        self.assertIn("if (redeemCost > 0)", render)
         self.assertNotIn("puntos", render.lower())
 
     def test_android_wallpaper_tracks_selected_theme_and_downloads_run_foreground(self):

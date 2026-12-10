@@ -826,7 +826,10 @@ STORE_PREMIUM_OFFERS = {
     20: {"id": "premium-20", "title": "Premium · 20 días", "price_cup": 300},
     30: {"id": "premium-30", "title": "Premium · 30 días", "price_cup": 500},
 }
-STORE_OPEN_STATUSES = {"awaiting_method", "awaiting_receipt", "receipt_received", "delivery_failed"}
+STORE_OPEN_STATUSES = {
+    "awaiting_method", "awaiting_receipt", "receipt_received", "processing",
+    "delivery_in_progress", "delivery_failed",
+}
 STORE_PREMIUM_REFERRAL_DEFAULTS = {5: 100}
 
 
@@ -861,15 +864,39 @@ def store_premium_catalog() -> list[dict]:
         return catalog
 
 
-def store_catalog() -> list[dict]:
-    """Only active articles/files explicitly published by an administrator."""
+_STORE_PRODUCT_CATEGORIES = {"premium", "vip", "otro"}
+
+
+def _store_file_products(*, app: bool = False) -> list[dict]:
+    """Active file products visible in one channel; old bot entries stay visible."""
     with _STORE_LOCK:
         products = _store_read().get("products", [])
         if not isinstance(products, list):
             return []
+        visible_key = "visible_en_app" if app else "visible_en_bot"
+        legacy_default = False if app else True
         return [dict(item) for item in products
                 if isinstance(item, dict) and item.get("active", True)
-                and item.get("kind") == "file" and item.get("file_id") and item.get("id")]
+                and item.get("kind") == "file" and item.get("file_id") and item.get("id")
+                and item.get(visible_key, legacy_default) is True]
+
+
+def store_catalog() -> list[dict]:
+    """Active file products published in the Telegram bot (legacy defaults visible)."""
+    return _store_file_products(app=False)
+
+
+def store_app_catalog() -> list[dict]:
+    """Active file products explicitly published in the app; never includes Premium plans."""
+    return _store_file_products(app=True)
+
+
+def store_admin_catalog() -> list[dict]:
+    """All saved file products for administrators, including paused/hidden entries."""
+    with _STORE_LOCK:
+        products = _store_read().get("products", [])
+        return [dict(item) for item in products if isinstance(item, dict)
+                and item.get("kind") == "file" and item.get("id")]
 
 
 def store_all_catalog() -> list[dict]:
@@ -885,21 +912,43 @@ def store_get_catalog_product(item_id: str) -> dict | None:
     return next((item for item in store_catalog() if str(item.get("id")) == str(item_id)), None)
 
 
+def store_get_app_product(item_id: str) -> dict | None:
+    return next((item for item in store_app_catalog() if str(item.get("id")) == str(item_id)), None)
+
+
 def store_create_product(file_id: str, filename: str, title: str,
-                         price_cup: int, referral_price: int) -> str:
-    if (not file_id or not title.strip() or not 0 <= price_cup <= 10_000_000
-            or not 0 <= referral_price <= 10_000_000):
+                         price_cup: int, referral_price: int, *, description: str = "",
+                         category: str = "otro", photo_file_id: str | None = None,
+                         visible_en_bot: bool = True, visible_en_app: bool = False,
+                         popular: bool = False) -> str:
+    title = str(title or "").strip()
+    description = str(description or "").strip()
+    category = str(category or "").strip().lower()
+    try:
+        price_cup = int(price_cup)
+        referral_price = int(referral_price)
+    except (TypeError, ValueError):
+        raise ValueError("invalid_product")
+    if (not file_id or not title or not description or len(title) > 80 or len(description) > 2000
+            or category not in _STORE_PRODUCT_CATEGORIES
+            or not 0 <= price_cup <= 10_000_000 or not 0 <= referral_price <= 10_000_000):
         raise ValueError("invalid_product")
     product_id = "f" + uuid.uuid4().hex[:12]
     entry = {
         "id": product_id,
         "kind": "file",
-        "title": title.strip()[:80],
+        "title": title[:80],
+        "description": description[:2000],
+        "category": category,
         "filename": str(filename or "archivo")[:180],
         "file_id": str(file_id),
+        "photo_file_id": str(photo_file_id) if photo_file_id else None,
         "price_cup": int(price_cup),
         "referral_price": int(referral_price),
         "active": True,
+        "visible_en_bot": bool(visible_en_bot),
+        "visible_en_app": bool(visible_en_app),
+        "popular": bool(popular),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     with _STORE_LOCK:
@@ -911,6 +960,76 @@ def store_create_product(file_id: str, filename: str, title: str,
         data["products"] = products[:500]
         _store_write(data)
     return product_id
+
+
+def store_update_product(product_id: str, **fields) -> dict | None:
+    """Update only supported product fields; order snapshots are never rewritten."""
+    allowed = {"title", "description", "category", "filename", "file_id", "photo_file_id",
+               "price_cup", "referral_price", "active", "visible_en_bot", "visible_en_app", "popular"}
+    if not fields or set(fields) - allowed:
+        raise ValueError("invalid_product_fields")
+    normalized = dict(fields)
+    if "title" in normalized:
+        normalized["title"] = str(normalized["title"] or "").strip()[:80]
+        if not normalized["title"]:
+            raise ValueError("invalid_product_title")
+    if "description" in normalized:
+        normalized["description"] = str(normalized["description"] or "").strip()[:2000]
+        if not normalized["description"]:
+            raise ValueError("invalid_product_description")
+    if "category" in normalized:
+        normalized["category"] = str(normalized["category"] or "").strip().lower()
+        if normalized["category"] not in _STORE_PRODUCT_CATEGORIES:
+            raise ValueError("invalid_product_category")
+    for key in ("price_cup", "referral_price"):
+        if key in normalized:
+            try:
+                normalized[key] = int(normalized[key])
+            except (TypeError, ValueError):
+                raise ValueError("invalid_product_price")
+            if not 0 <= normalized[key] <= 10_000_000:
+                raise ValueError("invalid_product_price")
+    if "file_id" in normalized and not str(normalized["file_id"] or "").strip():
+        raise ValueError("invalid_delivery_file")
+    if "filename" in normalized:
+        normalized["filename"] = str(normalized["filename"] or "archivo")[:180]
+    if "photo_file_id" in normalized:
+        normalized["photo_file_id"] = str(normalized["photo_file_id"] or "") or None
+    for key in ("active", "visible_en_bot", "visible_en_app", "popular"):
+        if key in normalized:
+            normalized[key] = bool(normalized[key])
+    with _STORE_LOCK:
+        data = _store_read()
+        for item in data.get("products", []):
+            if isinstance(item, dict) and str(item.get("id")) == str(product_id):
+                item.update(normalized)
+                item["updated_at"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    _store_write(data)
+                except OSError:
+                    return None
+                return dict(item)
+    return None
+
+
+def store_delete_product(product_id: str) -> bool:
+    """Delete a listing only; prior order snapshots remain in the orders collection."""
+    with _STORE_LOCK:
+        data = _store_read()
+        products = data.get("products", [])
+        if not isinstance(products, list):
+            return False
+        kept = [item for item in products
+                if not (isinstance(item, dict) and str(item.get("id")) == str(product_id)
+                        and item.get("kind") == "file")]
+        if len(kept) == len(products):
+            return False
+        data["products"] = kept
+        try:
+            _store_write(data)
+        except OSError:
+            return False
+        return True
 
 
 def store_set_premium_referral_price(days: int, amount: int) -> None:
@@ -942,42 +1061,62 @@ def store_archive_product(product_id: str) -> bool:
     return False
 
 
-def store_create_cash_order(user_id: int, item_id: str, name: str, username: str | None) -> dict | None:
-    item = store_get_item(item_id)
-    if not item or int(item.get("price_cup", 0) or 0) <= 0 or user_id <= 0:
+def store_create_cash_order(user_id: int, item_id: str, name: str, username: str | None, *,
+                            item_lookup=store_get_item, request_id: str | None = None) -> dict | None:
+    if user_id <= 0 or (request_id and not re.fullmatch(r"[a-f0-9]{32}", request_id)):
         return None
-    gross = int(item["price_cup"])
-    commission = max(0, round(gross * 0.05)) if item.get("kind") == "file" else 0
-    order = {
-        "id": uuid.uuid4().hex[:12], "user_id": int(user_id),
-        "buyer_name": str(name or "Usuario")[:80],
-        "username": str(username or "").lstrip("@")[:64],
-        "item_id": str(item_id), "item": item, "method": "",
-        "amount_cup": gross, "amount_referral": 0,
-        "commission_rate": 0.05 if item.get("kind") == "file" else 0,
-        "commission_cup": commission, "net_cup": gross - commission,
-        "status": "awaiting_method", "created_at": datetime.now(timezone.utc).isoformat(),
-    }
     with _STORE_LOCK:
         data = _store_read()
         orders = data.get("orders", [])
         if not isinstance(orders, list):
             orders = []
+        if request_id:
+            existing = next((row for row in orders if isinstance(row, dict)
+                             and int(row.get("user_id", 0) or 0) == int(user_id)
+                             and row.get("idempotency_key") == request_id), None)
+            if existing:
+                return {**existing, "_idempotent_replay": True}
+        if any(isinstance(row, dict) and int(row.get("user_id", 0) or 0) == int(user_id)
+               and row.get("status") in STORE_OPEN_STATUSES for row in orders):
+            return None
+        item = item_lookup(item_id)
+        if not item or int(item.get("price_cup", 0) or 0) <= 0:
+            return None
+        gross = int(item["price_cup"])
+        commission = max(0, round(gross * 0.05)) if item.get("kind") == "file" else 0
+        order = {
+            "id": uuid.uuid4().hex[:12], "user_id": int(user_id),
+            "buyer_name": str(name or "Usuario")[:80],
+            "username": str(username or "").lstrip("@")[:64],
+            "item_id": str(item_id), "item": item, "method": "",
+            "amount_cup": gross, "amount_referral": 0,
+            "commission_rate": 0.05 if item.get("kind") == "file" else 0,
+            "commission_cup": commission, "net_cup": gross - commission,
+            "status": "awaiting_method", "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if request_id:
+            order["idempotency_key"] = request_id
         orders.insert(0, order)
         data["orders"] = orders[:500]
         try:
             _store_write(data)
         except OSError:
             return None
-    return order
+        return order
 
 
 def store_create_catalog_cash_order(user_id: int, item_id: str, name: str,
-                                   username: str | None) -> dict | None:
+                                   username: str | None, request_id: str | None = None) -> dict | None:
     """App-only order adapter; Premium purchases belong to the plans flow."""
-    if not store_get_catalog_product(item_id):
+    if not store_get_app_product(item_id):
         return None
-    return store_create_cash_order(user_id, item_id, name, username)
+    order = store_create_cash_order(
+        user_id, item_id, name, username, item_lookup=store_get_app_product,
+        request_id=request_id,
+    )
+    if order is None and store_open_order_for_user(user_id):
+        return {"_pending": True}
+    return order
 
 
 def store_orders_for_user(user_id: int) -> list[dict]:
@@ -1016,6 +1155,31 @@ def store_update_order(order_id: str, **fields) -> dict | None:
     return None
 
 
+def store_claim_order_delivery(order_id: str, actor_id: int | None = None) -> dict | None:
+    """Atomically reserve an order before sending its Telegram delivery."""
+    allowed = {"processing", "receipt_received", "delivery_failed"}
+    with _STORE_LOCK:
+        data = _store_read()
+        for order in data.get("orders", []):
+            if not isinstance(order, dict) or str(order.get("id")) != str(order_id):
+                continue
+            if order.get("status") not in allowed:
+                return None
+            now = datetime.now(timezone.utc).isoformat()
+            order.update({
+                "status": "delivery_in_progress",
+                "delivery_started_at": now,
+                "approved_by": actor_id,
+                "updated_at": now,
+            })
+            try:
+                _store_write(data)
+            except OSError:
+                return None
+            return dict(order)
+    return None
+
+
 def store_open_order_for_user(user_id: int) -> dict | None:
     with _STORE_LOCK:
         orders = _store_read().get("orders", [])
@@ -1025,12 +1189,27 @@ def store_open_order_for_user(user_id: int) -> dict | None:
 
 
 def store_redeem_with_balance(user_id: int, item_id: str, name: str,
-                              username: str | None) -> tuple[bool, str, dict | None, int]:
+                              username: str | None, *, item_lookup=store_get_item,
+                              request_id: str | None = None) -> tuple[bool, str, dict | None, int]:
     """Charge referral balance and persist the purchase record under one process lock."""
-    if user_id <= 0 or is_owner(user_id):
+    if (user_id <= 0 or is_owner(user_id)
+            or (request_id and not re.fullmatch(r"[a-f0-9]{32}", request_id))):
         return False, "invalid", None, get_user_balance(user_id)
     with _STORE_LOCK:
-        item = store_get_item(item_id)
+        store_data = _store_read()
+        existing_orders = store_data.get("orders", [])
+        if not isinstance(existing_orders, list):
+            existing_orders = []
+        if request_id:
+            existing = next((row for row in existing_orders if isinstance(row, dict)
+                             and int(row.get("user_id", 0) or 0) == int(user_id)
+                             and row.get("idempotency_key") == request_id), None)
+            if existing:
+                return True, "duplicate", dict(existing), get_user_balance(user_id)
+        if any(isinstance(row, dict) and int(row.get("user_id", 0) or 0) == int(user_id)
+               and row.get("status") in STORE_OPEN_STATUSES for row in existing_orders):
+            return False, "pending", None, get_user_balance(user_id)
+        item = item_lookup(item_id)
         if not item:
             return False, "missing", None, get_user_balance(user_id)
         try:
@@ -1058,7 +1237,8 @@ def store_redeem_with_balance(user_id: int, item_id: str, name: str,
                 "amount_cup": 0, "amount_referral": price, "balance_after": balance - price,
                 "status": "processing", "created_at": datetime.now(timezone.utc).isoformat(),
             }
-            store_data = _store_read()
+            if request_id:
+                order["idempotency_key"] = request_id
             original_store_data = copy.deepcopy(store_data)
             orders = store_data.get("orders", [])
             if not isinstance(orders, list):
@@ -1079,11 +1259,15 @@ def store_redeem_with_balance(user_id: int, item_id: str, name: str,
 
 
 def store_redeem_catalog_with_balance(user_id: int, item_id: str, name: str,
-                                      username: str | None) -> tuple[bool, str, dict | None, int]:
+                                      username: str | None, request_id: str | None = None
+                                      ) -> tuple[bool, str, dict | None, int]:
     """App-only redemption adapter that rejects Premium plan IDs."""
-    if not store_get_catalog_product(item_id):
+    if not store_get_app_product(item_id):
         return False, "missing", None, get_user_balance(user_id)
-    return store_redeem_with_balance(user_id, item_id, name, username)
+    return store_redeem_with_balance(
+        user_id, item_id, name, username, item_lookup=store_get_app_product,
+        request_id=request_id,
+    )
 
 
 def referral_link(user_id: int, bot_username: str | None = None) -> str:
@@ -3569,11 +3753,85 @@ def store_admin_keyboard() -> InlineKeyboardMarkup:
 
 
 def store_admin_products_keyboard() -> InlineKeyboardMarkup:
-    products = [item for item in store_catalog() if item.get("kind") == "file"][:12]
-    rows = [[btn(f"🗑️ retirar · {str(item.get('title', 'Archivo'))[:28]}",
-                 callback_data=f"admin:store:archive:{item['id']}")] for item in products]
+    products = store_admin_catalog()[:30]
+    rows = [[btn(
+        f"{'⏸' if not item.get('active', True) else '📦'} {str(item.get('title', 'Archivo'))[:22]} · "
+        f"{'bot✓' if item.get('visible_en_bot', True) else 'bot–'} "
+        f"{'app✓' if item.get('visible_en_app', False) else 'app–'}",
+        callback_data=f"admin:store:manage:{item['id']}",
+    )] for item in products]
     rows.append([btn("⬅️ gestión del Catálogo", callback_data="admin:store")])
     return InlineKeyboardMarkup(rows)
+
+
+def store_admin_product_text(item: dict) -> str:
+    category = {"premium": "Premium", "vip": "VIP", "otro": "Otro"}.get(
+        str(item.get("category", "otro")), "Otro")
+    lines = [
+        f"ID: {{mono:{item.get('id', '?')}}}",
+        f"Estado: {'activo' if item.get('active', True) else 'pausado'}",
+        f"Bot: {'publicado' if item.get('visible_en_bot', True) else 'oculto'} · "
+        f"App: {'publicado' if item.get('visible_en_app', False) else 'oculto'}",
+        f"Popular: {'sí' if item.get('popular', False) else 'no'} · Categoría: {category}",
+        f"CUP: {int(item.get('price_cup', 0) or 0)} · Referidos: {int(item.get('referral_price', 0) or 0)}",
+        f"Foto: {'sí' if item.get('photo_file_id') else 'no'}",
+        f"Descripción: {str(item.get('description') or '(sin descripción legacy)')[:500]}",
+        f"Archivo de entrega: {str(item.get('filename') or 'archivo')[:100]}",
+    ]
+    return card(f"📦 {str(item.get('title', 'Producto'))[:80]}", lines)
+
+
+def store_admin_product_keyboard(item: dict) -> InlineKeyboardMarkup:
+    item_id = str(item.get("id", ""))
+    rows = [
+        [btn("✏️ nombre", callback_data=f"admin:store:edit:title:{item_id}"),
+         btn("✏️ descripción", callback_data=f"admin:store:edit:description:{item_id}")],
+        [btn("📂 categoría", callback_data=f"admin:store:edit:category:{item_id}"),
+         btn("💵 precio CUP", callback_data=f"admin:store:edit:price_cup:{item_id}")],
+        [btn("🎁 precio referidos", callback_data=f"admin:store:edit:referral_price:{item_id}")],
+        [btn("📄 reemplazar entrega", callback_data=f"admin:store:replace_file:{item_id}")],
+        [btn("🖼️ reemplazar foto", callback_data=f"admin:store:replace_photo:{item_id}")],
+        [btn("🗑️ quitar foto", callback_data=f"admin:store:remove_photo:{item_id}")],
+        [btn("👁️ ocultar del bot" if item.get("visible_en_bot", True) else "👁️ publicar en bot",
+             callback_data=f"admin:store:toggle_bot:{item_id}")],
+        [btn("📱 ocultar de app" if item.get("visible_en_app", False) else "📱 publicar en app",
+             callback_data=f"admin:store:toggle_app:{item_id}"),
+         btn("⭐ quitar Popular" if item.get("popular", False) else "⭐ marcar Popular",
+             callback_data=f"admin:store:toggle_popular:{item_id}")],
+        [btn("⏸️ pausar" if item.get("active", True) else "▶️ activar",
+             callback_data=f"admin:store:toggle_active:{item_id}"),
+         btn("🗑️ borrar", callback_data=f"admin:store:delete:{item_id}")],
+        [btn("⬅️ lista de publicaciones", callback_data="admin:store:products")],
+    ]
+    if not item.get("photo_file_id"):
+        rows[5] = [btn("🗑️ quitar foto (sin foto)", callback_data=f"admin:store:manage:{item_id}")]
+    return InlineKeyboardMarkup(rows)
+
+
+def store_category_keyboard(prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("Premium", callback_data=f"{prefix}:premium"),
+         btn("VIP", callback_data=f"{prefix}:vip"),
+         btn("Otro", callback_data=f"{prefix}:otro")],
+        [btn("❌ cancelar", callback_data="admin:store")],
+    ])
+
+
+def store_new_photo_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        btn("Sí, enviar foto", callback_data="admin:store:new_photo:yes"),
+        btn("No, continuar", callback_data="admin:store:new_photo:no"),
+    ], [btn("❌ cancelar", callback_data="admin:store")]])
+
+
+def _store_finish_new_product(state: dict, photo_file_id: str | None = None) -> str:
+    return store_create_product(
+        str(state.get("file_id", "")), str(state.get("filename", "archivo")),
+        str(state.get("title", "")), int(state.get("price_cup", 0)),
+        int(state.get("referral_price", 0)), description=str(state.get("description", "")),
+        category=str(state.get("category", "otro")), photo_file_id=photo_file_id,
+        visible_en_bot=True, visible_en_app=False, popular=False,
+    )
 
 
 def store_admin_orders_text() -> str:
@@ -3669,12 +3927,11 @@ async def notify_store_admins(bot_obj, order: dict, *, receipt_message=None) -> 
 
 
 async def deliver_store_order(bot_obj, order: dict, actor_id: int | None = None) -> tuple[bool, str]:
-    """Deliver an approved CUP order or a balance redemption exactly once."""
+    """Claim an approved order before delivery so concurrent requests cannot duplicate it."""
     order_id = str(order.get("id", ""))
-    current = store_order(order_id)
-    if not current or current.get("status") not in {"processing", "receipt_received", "delivery_failed"}:
-        return False, "El pedido ya fue procesado o no está disponible."
-    store_update_order(order_id, status="processing", approved_by=actor_id)
+    current = store_claim_order_delivery(order_id, actor_id)
+    if not current:
+        return False, "El pedido ya está en entrega, fue procesado o no está disponible."
     item = current.get("item", {})
     user_id = int(current.get("user_id", 0) or 0)
     try:
@@ -7129,6 +7386,183 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer(sc("Sin acceso"), show_alert=True)
             return
 
+        if query.data.startswith("admin:store:new_category:"):
+            state = context.user_data.get("admin_state")
+            category = query.data.rsplit(":", 1)[-1]
+            if not isinstance(state, dict) or state.get("step") != "store_category" or category not in _STORE_PRODUCT_CATEGORIES:
+                await query.answer(sc("Paso no válido; reinicia la publicación."), show_alert=True)
+                return
+            state.update({"category": category, "step": "store_cash_price"})
+            context.user_data["admin_state"] = state
+            await query.answer()
+            await edit_query_message_text(query.message, card("💵 precio CUP", [
+                "Escribe el precio entero en CUP (0 si no se ofrece pago en CUP).",
+            ]), reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data="admin:store")]]))
+            return
+
+        if query.data.startswith("admin:store:new_photo:"):
+            state = context.user_data.get("admin_state")
+            answer = query.data.rsplit(":", 1)[-1]
+            if not isinstance(state, dict) or state.get("step") != "store_photo_choice" or answer not in {"yes", "no"}:
+                await query.answer(sc("Paso no válido; reinicia la publicación."), show_alert=True)
+                return
+            if answer == "yes":
+                state["step"] = "store_photo"
+                context.user_data["admin_state"] = state
+                await query.answer()
+                await edit_query_message_text(query.message, card("🖼️ foto opcional", [
+                    "Envía una foto de Telegram para mostrarla como imagen del producto.",
+                    "No es el archivo que se entrega al comprador.",
+                ]), reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data="admin:store")]]))
+                return
+            try:
+                product_id = _store_finish_new_product(state)
+            except (TypeError, ValueError, OSError):
+                log.exception("No se pudo publicar un producto de tienda")
+                await query.answer(sc("No se pudo guardar el producto."), show_alert=True)
+                context.user_data.pop("admin_state", None)
+                return
+            context.user_data.pop("admin_state", None)
+            schedule_data_backup(context.application, "producto de tienda publicado")
+            await query.answer(sc("Producto publicado"))
+            await edit_query_message_text(query.message, card("✅ producto creado", [
+                f"{state.get('title', '')} · {int(state.get('price_cup', 0))} CUP",
+                f"Canje con referidos: {int(state.get('referral_price', 0))}$",
+                f"ID: {{mono:{product_id}}}", "Visible en bot, oculto en app y no Popular.",
+            ]), reply_markup=InlineKeyboardMarkup([[btn("📚 gestión del Catálogo", callback_data="admin:store")]]))
+            return
+
+        if query.data.startswith("admin:store:edit_category:"):
+            parts = query.data.split(":")
+            if len(parts) != 5:
+                await query.answer(sc("Categoría no válida."), show_alert=True)
+                return
+            product_id, category = parts[3], parts[4]
+            state = context.user_data.get("admin_state")
+            if (not isinstance(state, dict) or state.get("step") != "store_edit_category"
+                    or str(state.get("product_id")) != product_id or category not in _STORE_PRODUCT_CATEGORIES):
+                await query.answer(sc("Selección caducada."), show_alert=True)
+                return
+            item = store_update_product(product_id, category=category)
+            context.user_data.pop("admin_state", None)
+            await query.answer(sc("Categoría actualizada") if item else sc("Producto no disponible"), show_alert=not item)
+            if item:
+                schedule_data_backup(context.application, "categoría de producto de tienda actualizada")
+                await edit_query_message_text(query.message, store_admin_product_text(item),
+                                              reply_markup=store_admin_product_keyboard(item))
+            return
+
+        if query.data.startswith("admin:store:manage:"):
+            product_id = query.data.rsplit(":", 1)[-1]
+            item = next((entry for entry in store_admin_catalog() if str(entry.get("id")) == product_id), None)
+            if not item:
+                await query.answer(sc("Producto no disponible."), show_alert=True)
+                return
+            context.user_data.pop("admin_state", None)
+            await query.answer()
+            await edit_query_message_text(query.message, store_admin_product_text(item),
+                                          reply_markup=store_admin_product_keyboard(item))
+            return
+
+        if query.data.startswith("admin:store:edit:"):
+            parts = query.data.split(":")
+            if len(parts) != 5:
+                await query.answer(sc("Campo no válido."), show_alert=True)
+                return
+            field, product_id = parts[3], parts[4]
+            item = next((entry for entry in store_admin_catalog() if str(entry.get("id")) == product_id), None)
+            if not item or field not in {"title", "description", "category", "price_cup", "referral_price"}:
+                await query.answer(sc("Producto o campo no disponible."), show_alert=True)
+                return
+            if field == "category":
+                context.user_data["admin_state"] = {"step": "store_edit_category", "product_id": product_id}
+                await query.answer()
+                await edit_query_message_text(query.message, card("📂 categoría", ["Selecciona Premium, VIP u Otro."]),
+                                              reply_markup=store_category_keyboard(f"admin:store:edit_category:{product_id}"))
+                return
+            context.user_data["admin_state"] = {"step": f"store_edit_{field}", "product_id": product_id}
+            prompts = {
+                "title": "Escribe el nuevo nombre (1–80 caracteres).",
+                "description": "Escribe la descripción obligatoria (máximo 2000 caracteres).",
+                "price_cup": "Escribe un precio entero entre 0 y 10000000 CUP.",
+                "referral_price": "Escribe un precio entero entre 0 y 10000000; 0 desactiva el canje.",
+            }
+            await query.answer()
+            await edit_query_message_text(query.message, card("✏️ editar producto", [prompts[field]]),
+                                          reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data=f"admin:store:manage:{product_id}")]]))
+            return
+
+        if query.data.startswith(("admin:store:replace_file:", "admin:store:replace_photo:")):
+            product_id = query.data.rsplit(":", 1)[-1]
+            item = next((entry for entry in store_admin_catalog() if str(entry.get("id")) == product_id), None)
+            if not item:
+                await query.answer(sc("Producto no disponible."), show_alert=True)
+                return
+            is_photo = query.data.startswith("admin:store:replace_photo:")
+            context.user_data["admin_state"] = {
+                "step": "store_edit_photo" if is_photo else "store_edit_file", "product_id": product_id,
+            }
+            await query.answer()
+            await edit_query_message_text(query.message, card("🖼️ reemplazar foto" if is_photo else "📄 reemplazar entrega", [
+                "Envía una foto de Telegram; no sustituye el archivo de entrega." if is_photo
+                else "Envía como documento el nuevo archivo que recibirá el comprador.",
+            ]), reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data=f"admin:store:manage:{product_id}")]]))
+            return
+
+        if query.data.startswith("admin:store:remove_photo:"):
+            product_id = query.data.rsplit(":", 1)[-1]
+            item = store_update_product(product_id, photo_file_id=None)
+            await query.answer(sc("Foto eliminada") if item else sc("Producto no disponible"), show_alert=not item)
+            if item:
+                schedule_data_backup(context.application, "foto de producto de tienda eliminada")
+                await edit_query_message_text(query.message, store_admin_product_text(item),
+                                              reply_markup=store_admin_product_keyboard(item))
+            return
+
+        for action, field in (("toggle_active", "active"), ("toggle_bot", "visible_en_bot"),
+                              ("toggle_app", "visible_en_app"), ("toggle_popular", "popular")):
+            prefix = f"admin:store:{action}:"
+            if query.data.startswith(prefix):
+                product_id = query.data[len(prefix):]
+                item = next((entry for entry in store_admin_catalog() if str(entry.get("id")) == product_id), None)
+                if not item:
+                    await query.answer(sc("Producto no disponible."), show_alert=True)
+                    return
+                default = field in {"active", "visible_en_bot"}
+                updated = store_update_product(product_id, **{field: not item.get(field, default)})
+                await query.answer(sc("Producto actualizado") if updated else sc("No se pudo guardar"), show_alert=not updated)
+                if updated:
+                    schedule_data_backup(context.application, "visibilidad o estado de producto actualizado")
+                    await edit_query_message_text(query.message, store_admin_product_text(updated),
+                                                  reply_markup=store_admin_product_keyboard(updated))
+                return
+
+        if query.data.startswith("admin:store:delete:"):
+            product_id = query.data.rsplit(":", 1)[-1]
+            if not any(str(item.get("id")) == product_id for item in store_admin_catalog()):
+                await query.answer(sc("Producto no disponible."), show_alert=True)
+                return
+            await query.answer()
+            await edit_query_message_text(query.message, card("⚠️ borrar publicación", [
+                "Se borrará la publicación del catálogo.",
+                "Los snapshots de pedidos previos se conservan.",
+            ]), reply_markup=InlineKeyboardMarkup([
+                [btn("🗑️ confirmar borrado", callback_data=f"admin:store:delete_confirm:{product_id}")],
+                [btn("❌ cancelar", callback_data=f"admin:store:manage:{product_id}")],
+            ]))
+            return
+
+        if query.data.startswith("admin:store:delete_confirm:"):
+            product_id = query.data.rsplit(":", 1)[-1]
+            removed = store_delete_product(product_id)
+            if removed:
+                schedule_data_backup(context.application, "publicación de tienda borrada")
+            await query.answer(sc("Publicación borrada; pedidos conservados") if removed else sc("Producto no disponible"), show_alert=not removed)
+            await edit_query_message_text(query.message, card("🗃️ publicaciones del Catálogo", [
+                "Publicación eliminada. Los pedidos previos siguen registrados.",
+            ]), reply_markup=store_admin_products_keyboard())
+            return
+
         if query.data == "admin:store":
             context.user_data.pop("admin_state", None)
             await query.answer()
@@ -7150,9 +7584,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await edit_query_message_text(
                 query.message,
                 card("📤 publicar en Catálogo", [
-                    "Envía el archivo como documento.",
-                    "Después indicarás nombre, precio CUP",
-                    "y precio en saldo de referidos.",
+                    "1. Envía el archivo de entrega como documento.",
+                    "2. Nombre, descripción y categoría Premium/VIP/Otro.",
+                    "3. Precios CUP y referidos (0 desactiva ese método).",
+                    "4. Foto opcional, separada del archivo de entrega.",
+                    "Se crea visible en bot, oculto en app y no Popular.",
                     "Límite de envío: 50 MiB.",
                 ]),
                 reply_markup=InlineKeyboardMarkup([[btn("❌ cancelar", callback_data="admin:store")]]),
@@ -7196,14 +7632,15 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         if query.data == "admin:store:products":
-            products = [item for item in store_catalog() if item.get("kind") == "file"]
+            products = store_admin_catalog()
             await query.answer()
             await edit_query_message_text(
                 query.message,
                 card("🗃️ publicaciones del Catálogo", [
-                    f"Publicaciones activas: {len(products)}",
-                    "Pulsa un botón para retirar una publicación.",
-                    "Los pedidos anteriores conservarán su registro.",
+                    f"Productos: {len(products)} · activos: {sum(bool(item.get('active', True)) for item in products)}",
+                    f"Visibles en bot: {sum(bool(item.get('visible_en_bot', True)) for item in products)} · app: {sum(bool(item.get('visible_en_app', False)) for item in products)}",
+                    "Abre un producto para editar campos, archivo/foto, visibilidad, estado y Popular.",
+                    "Borrar una publicación no elimina snapshots de pedidos previos.",
                 ]),
                 reply_markup=store_admin_products_keyboard(),
             )
@@ -8802,56 +9239,78 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if not 1 <= len(title) <= 80 or any(ord(char) < 32 for char in title):
                 await message.reply_text(sc("El nombre debe tener entre 1 y 80 caracteres."))
                 return
-            admin_state.update({"step": "store_cash_price", "title": title})
+            admin_state.update({"step": "store_description", "title": title})
             context.user_data["admin_state"] = admin_state
-            await message.reply_text(sc("Escribe el precio en CUP (entero y mayor que 0)."))
+            await message.reply_text(sc("Escribe una descripción obligatoria (máximo 2000 caracteres)."))
+            return
+
+        if step == "store_description":
+            description = text.strip()
+            if not description or len(description) > 2000 or any(ord(char) < 32 and char not in "\n\t" for char in description):
+                await message.reply_text(sc("La descripción debe tener entre 1 y 2000 caracteres."))
+                return
+            admin_state.update({"step": "store_category", "description": description})
+            context.user_data["admin_state"] = admin_state
+            await message.reply_text(sc("Selecciona la categoría del producto."),
+                                     reply_markup=store_category_keyboard("admin:store:new_category"))
             return
 
         if step == "store_cash_price":
             try:
                 price = int(text.strip())
-                if not 1 <= price <= 10_000_000:
+                if not 0 <= price <= 10_000_000:
                     raise ValueError
             except ValueError:
-                await message.reply_text(sc("Envía un importe entero entre 1 y 10000000 CUP."))
+                await message.reply_text(sc("Envía un importe entero entre 0 y 10000000 CUP."))
                 return
             admin_state.update({"step": "store_referral_price", "price_cup": price})
             context.user_data["admin_state"] = admin_state
-            await message.reply_text(sc("Ahora escribe el precio en saldo de referidos (entero y mayor que 0)."))
+            await message.reply_text(sc("Ahora escribe el precio entero en saldo de referidos (0 desactiva el canje)."))
             return
 
         if step == "store_referral_price":
             try:
                 referral_price = int(text.strip())
-                if not 1 <= referral_price <= 10_000_000:
+                if not 0 <= referral_price <= 10_000_000:
                     raise ValueError
             except ValueError:
-                await message.reply_text(sc("Envía un importe entero entre 1 y 10000000 de saldo."))
+                await message.reply_text(sc("Envía un importe entero entre 0 y 10000000 de saldo."))
                 return
+            admin_state.update({"referral_price": referral_price, "step": "store_photo_choice"})
+            context.user_data["admin_state"] = admin_state
+            await message.reply_text(card("🖼️ foto del producto", [
+                "¿Quieres añadir una foto promocional opcional?",
+                "La foto no sustituye ni se usa como archivo de entrega.",
+            ]), reply_markup=store_new_photo_keyboard())
+            return
+
+        edit_steps = {
+            "store_edit_title": "title", "store_edit_description": "description",
+            "store_edit_price_cup": "price_cup", "store_edit_referral_price": "referral_price",
+        }
+        if step in edit_steps:
+            field = edit_steps[step]
+            product_id = str(admin_state.get("product_id", ""))
             try:
-                product_id = store_create_product(
-                    str(admin_state.get("file_id", "")),
-                    str(admin_state.get("filename", "archivo")),
-                    str(admin_state.get("title", "")),
-                    int(admin_state.get("price_cup", 0)), referral_price,
-                )
-            except (TypeError, ValueError, OSError):
-                log.exception("No se pudo publicar un producto de tienda")
-                await message.reply_text(sc("No se pudo guardar el producto. Vuelve a iniciarlo desde Catálogo."))
-                context.user_data.pop("admin_state", None)
+                if field in {"price_cup", "referral_price"}:
+                    value = int(text)
+                    if not 0 <= value <= 10_000_000:
+                        raise ValueError
+                else:
+                    value = text.strip()
+                    limit = 80 if field == "title" else 2000
+                    if not value or len(value) > limit:
+                        raise ValueError
+                item = store_update_product(product_id, **{field: value})
+            except (TypeError, ValueError):
+                await message.reply_text(sc("Valor no válido. Vuelve a intentarlo o cancela la edición."))
+                return
+            if not item:
+                await message.reply_text(sc("No se pudo guardar; el producto no está disponible."))
                 return
             context.user_data.pop("admin_state", None)
-            schedule_data_backup(context.application, "producto de tienda publicado")
-            await message.reply_text(
-                card("✅ producto publicado", [
-                    f"Nombre: {admin_state.get('title', '')}",
-                    f"Precio CUP: {int(admin_state['price_cup'])} CUP",
-                    f"Precio referido: {referral_price}$",
-                    f"ID: {{mono:{product_id}}}",
-                    "Ya aparece en el Catálogo, separado de los planes Premium.",
-                ]),
-                reply_markup=InlineKeyboardMarkup([[btn("📚 gestión del Catálogo", callback_data="admin:store")]]),
-            )
+            schedule_data_backup(context.application, "campo de producto de tienda actualizado")
+            await message.reply_text(store_admin_product_text(item), reply_markup=store_admin_product_keyboard(item))
             return
 
         if step == "store_premium_referral_price":
@@ -8881,6 +9340,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if step == "store_file":
             await message.reply_text(sc("Envía primero el archivo como documento."))
+            return
+
+        if step in {"store_photo_choice", "store_photo", "store_edit_photo", "store_edit_file"}:
+            await message.reply_text(sc("Completa el paso actual con los botones o el archivo multimedia solicitado."))
             return
 
         if step == "ai_create_username":
@@ -9567,6 +10030,76 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text(sc("Usa el chat privado del bot."))
         return
     admin_state = context.user_data.get("admin_state")
+    if admin_state and is_admin(user.id):
+        step = admin_state.get("step")
+        if step == "store_file":
+            document = getattr(message, "document", None)
+            if not document:
+                await message.reply_text(sc("Envía el producto como documento de Telegram."))
+                return
+            size = int(getattr(document, "file_size", 0) or 0)
+            if size > BOT_API_SEND_LIMIT:
+                await message.reply_text(sc("El archivo supera el máximo de 50 MiB. Envía otro archivo."))
+                return
+            admin_state.update({
+                "step": "store_name", "file_id": str(getattr(document, "file_id", "")),
+                "filename": str(getattr(document, "file_name", "") or "archivo")[:180],
+            })
+            context.user_data["admin_state"] = admin_state
+            await message.reply_text(sc("Archivo de entrega recibido. Escribe el nombre que verán los usuarios (máximo 80 caracteres)."))
+            return
+        if step in {"store_photo", "store_edit_photo"}:
+            photos = getattr(message, "photo", None)
+            if not photos:
+                await message.reply_text(sc("Envía una foto de Telegram (no un documento); el archivo de entrega permanece separado."))
+                return
+            photo_file_id = str(getattr(photos[-1], "file_id", ""))
+            if step == "store_photo":
+                try:
+                    product_id = _store_finish_new_product(admin_state, photo_file_id)
+                except (TypeError, ValueError, OSError):
+                    log.exception("No se pudo publicar un producto de tienda")
+                    context.user_data.pop("admin_state", None)
+                    await message.reply_text(sc("No se pudo guardar el producto. Vuelve a iniciarlo desde Catálogo."))
+                    return
+                context.user_data.pop("admin_state", None)
+                schedule_data_backup(context.application, "producto de tienda publicado")
+                await message.reply_text(card("✅ producto creado", [
+                    f"Nombre: {admin_state.get('title', '')}",
+                    f"Precio CUP: {int(admin_state.get('price_cup', 0))} CUP",
+                    f"Canje con referidos: {int(admin_state.get('referral_price', 0))}$",
+                    f"ID: {{mono:{product_id}}}", "Visible en bot, oculto en app y no Popular.",
+                ]), reply_markup=InlineKeyboardMarkup([[btn("📚 gestión del Catálogo", callback_data="admin:store")]]))
+                return
+            item = store_update_product(str(admin_state.get("product_id", "")), photo_file_id=photo_file_id)
+            context.user_data.pop("admin_state", None)
+            if item:
+                schedule_data_backup(context.application, "foto de producto de tienda actualizada")
+                await message.reply_text(store_admin_product_text(item), reply_markup=store_admin_product_keyboard(item))
+            else:
+                await message.reply_text(sc("No se pudo guardar la foto; el producto no está disponible."))
+            return
+        if step == "store_edit_file":
+            document = getattr(message, "document", None)
+            if not document:
+                await message.reply_text(sc("Envía el nuevo archivo de entrega como documento."))
+                return
+            size = int(getattr(document, "file_size", 0) or 0)
+            if size > BOT_API_SEND_LIMIT:
+                await message.reply_text(sc("El archivo supera el máximo de 50 MiB. Envía otro archivo."))
+                return
+            item = store_update_product(
+                str(admin_state.get("product_id", "")),
+                file_id=str(getattr(document, "file_id", "")),
+                filename=str(getattr(document, "file_name", "") or "archivo")[:180],
+            )
+            context.user_data.pop("admin_state", None)
+            if item:
+                schedule_data_backup(context.application, "archivo de entrega de producto actualizado")
+                await message.reply_text(store_admin_product_text(item), reply_markup=store_admin_product_keyboard(item))
+            else:
+                await message.reply_text(sc("No se pudo reemplazar el archivo de entrega."))
+            return
     pending_order = store_open_order_for_user(user.id)
     if pending_order and pending_order.get("status") == "awaiting_receipt":
         media = getattr(message, "photo", None)
@@ -9593,24 +10126,6 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 "Tras verificar el pago, recibirás tu compra aquí.",
             ]),
         )
-        return
-
-    if admin_state and is_admin(user.id) and admin_state.get("step") == "store_file":
-        document = getattr(message, "document", None)
-        if not document:
-            await message.reply_text(sc("Envía el producto como documento de Telegram."))
-            return
-        size = int(getattr(document, "file_size", 0) or 0)
-        if size > BOT_API_SEND_LIMIT:
-            await message.reply_text(sc("El archivo supera el máximo de 50 MiB. Envía otro archivo."))
-            return
-        admin_state.update({
-            "step": "store_name",
-            "file_id": str(getattr(document, "file_id", "")),
-            "filename": str(getattr(document, "file_name", "") or "archivo")[:180],
-        })
-        context.user_data["admin_state"] = admin_state
-        await message.reply_text(sc("Archivo recibido. Escribe el nombre que verán los usuarios (máximo 80 caracteres)."))
         return
 
     if admin_state and is_owner(user.id):
@@ -9931,6 +10446,60 @@ async def post_init(application: Application) -> None:
 
     identity = await application.bot.get_me()
     application.bot_data["bot_username"] = identity.username or os.getenv("BOT_USERNAME", "jk_down_bot")
+    from web_store import configure_store_runtime
+
+    def bridge_store_coroutine(coroutine, operation: str) -> bool:
+        try:
+            future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            return bool(future.result(timeout=60))
+        except TimeoutError:
+            log.warning("La operación móvil de tienda excedió el tiempo de espera: %s", operation)
+            return False
+        except Exception as exc:
+            log.warning("Falló una operación móvil de tienda (%s, %s)", operation, type(exc).__name__)
+            return False
+
+    async def send_app_cash_order(order: dict) -> bool:
+        if not isinstance(order, dict) or not order.get("id"):
+            return False
+        current = store_order(str(order["id"]))
+        if not current or current.get("status") != "awaiting_method":
+            return False
+        await application.bot.send_message(
+            chat_id=int(current.get("user_id", 0)),
+            text=card("💳 pedido en CUP", [
+                f"Artículo: {current['item']['title']}",
+                f"Importe: {current['amount_cup']} CUP",
+                "Elige Transfermóvil o saldo móvil.",
+                "Después envía el comprobante en este chat.",
+                "",
+                *payment_details_lines(),
+            ]),
+            reply_markup=InlineKeyboardMarkup(
+                payment_details_keyboard() + store_payment_method_keyboard(current["id"]).inline_keyboard
+            ),
+        )
+        return True
+
+    async def deliver_app_order_async(order: dict) -> bool:
+        success, _message = await deliver_store_order(application.bot, order)
+        if success:
+            schedule_data_backup(application, "canje de tienda desde APK")
+        return success
+
+    def deliver_app_order(order: dict) -> bool:
+        return bridge_store_coroutine(deliver_app_order_async(order), "entrega")
+
+    def notify_app_cash_order(order: dict) -> bool:
+        return bridge_store_coroutine(send_app_cash_order(order), "pedido CUP")
+
+    configure_store_runtime(
+        deliver_order=deliver_app_order,
+        cash_order_notifier=notify_app_cash_order,
+        referral_link_checker=lambda user_id: referral_link(
+            user_id, application.bot_data.get("bot_username")
+        ),
+    )
     await asyncio.to_thread(expire_cloud_files)
     application.bot_data["cloud_expiration_task"] = asyncio.create_task(cloud_expiration_monitor(application))
     if TODUS_BOT_PHONE and TODUS_BOT_PASSWORD:
@@ -10073,9 +10642,10 @@ async def mark_unfinished_tasks_interrupted(application: Application) -> int:
 
 
 async def post_shutdown(application: Application) -> None:
-    from web_store import configure_app_task_bridge
+    from web_store import configure_app_task_bridge, configure_store_runtime
 
     configure_app_task_bridge(None)
+    configure_store_runtime()
     expiration_task = application.bot_data.get("cloud_expiration_task")
     if expiration_task:
         expiration_task.cancel()
@@ -10559,6 +11129,7 @@ def main() -> None:
             profile_checker=sync_app_profile,
             profile_photo_checker=sync_app_profile_photo,
             store_catalog=store_catalog,
+            store_app_catalog=store_app_catalog,
             store_balance=get_user_balance,
             store_cash_order=store_create_catalog_cash_order,
             store_redeem=store_redeem_catalog_with_balance,

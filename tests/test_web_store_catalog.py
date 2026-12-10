@@ -1,0 +1,221 @@
+import json
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+import web_store
+
+
+@pytest.fixture
+def app_server(monkeypatch):
+    monkeypatch.setattr(
+        web_store.sync_api,
+        "app_identity_for_token",
+        lambda token: {"user_id": 4242, "device_id": "device-1"}
+        if token == "valid-mobile-token" else None,
+    )
+    monkeypatch.setattr(web_store.sync_api, "user_id_for_token", lambda _token: None)
+    monkeypatch.setattr(web_store.sync_api, "app_access_ban", lambda *_args: None)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), web_store.StoreHandler)
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+def _authorized(path, method="GET", body=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Authorization": "Bearer valid-mobile-token"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    return Request(path, data=data, headers=headers, method=method)
+
+
+def test_mobile_catalog_only_returns_active_app_visible_product_metadata(app_server, monkeypatch):
+    monkeypatch.setattr(
+        web_store,
+        "_STORE_APP_CATALOG",
+        lambda: [
+            {
+                "id": "visible-1", "kind": "file", "title": "Guía real",
+                "description": "Descripción publicada", "category": "vip",
+                "price_cup": 250, "referral_price": 40,
+                "photo_file_id": "private-photo-id", "file_id": "private-file-id",
+                "visible_en_app": True, "active": True, "popular": True,
+            },
+            {
+                "id": "hidden-1", "kind": "file", "title": "Oculto",
+                "file_id": "private-hidden-file", "visible_en_app": False, "active": True,
+            },
+            {
+                "id": "paused-1", "kind": "file", "title": "Pausado",
+                "file_id": "private-paused-file", "visible_en_app": True, "active": False,
+            },
+        ],
+    )
+    monkeypatch.setattr(web_store, "_STORE_BALANCE", lambda _user_id: 77)
+    monkeypatch.setattr(
+        web_store,
+        "_PROFILE_CHECKER",
+        lambda _user_id: {"referrals": 3, "referral_earned": 90, "referral_spent": 13},
+    )
+    monkeypatch.setattr(web_store, "_STORE_ORDERS", lambda _user_id: [])
+
+    with urlopen(_authorized(f"{app_server}/api/app/store/catalog"), timeout=3) as response:
+        payload = json.loads(response.read())
+
+    assert payload["ok"] is True
+    assert payload["balance"] == 77
+    assert payload["referrals"] == 3
+    assert payload["referral_earned"] == 90
+    assert payload["referral_spent"] == 13
+    assert payload["catalog"] == [{
+        "id": "visible-1", "kind": "file", "title": "Guía real",
+        "description": "Descripción publicada", "category": "vip",
+        "price_cup": 250, "referral_price": 40,
+        "photo_available": True, "popular": True,
+    }]
+    assert "private-file-id" not in json.dumps(payload)
+    assert "private-photo-id" not in json.dumps(payload)
+
+
+def test_product_photo_requires_token_and_app_visibility(app_server, monkeypatch):
+    image = b"\xff\xd8catalog-photo\xff\xd9"
+    rows = [
+        {"id": "public", "file_id": "delivery", "photo_file_id": "photo-1", "visible_en_app": True},
+        {"id": "private", "file_id": "delivery-2", "photo_file_id": "photo-2", "visible_en_app": False},
+    ]
+    monkeypatch.setattr(web_store, "_STORE_APP_CATALOG", lambda: rows)
+    called = []
+    monkeypatch.setattr(
+        web_store,
+        "_telegram_file_bytes",
+        lambda file_id, max_bytes: called.append((file_id, max_bytes)) or (image, "image/jpeg"),
+    )
+
+    request = _authorized(f"{app_server}/api/app/store/photo?product_id=public")
+    with urlopen(request, timeout=3) as response:
+        assert response.status == 200
+        assert response.headers.get_content_type() == "image/jpeg"
+        assert response.read() == image
+    assert called == [("photo-1", 4 * 1024 * 1024)]
+
+    with pytest.raises(HTTPError) as hidden:
+        urlopen(_authorized(f"{app_server}/api/app/store/photo?product_id=private"), timeout=3)
+    assert hidden.value.code == 404
+    with pytest.raises(HTTPError) as unauthenticated:
+        urlopen(f"{app_server}/api/app/store/photo?product_id=public", timeout=3)
+    assert unauthenticated.value.code == 401
+
+
+def test_mobile_referral_endpoint_uses_real_backend_link(app_server, monkeypatch):
+    monkeypatch.setattr(web_store.sync_api, "premium_activation_status", lambda *_args: "pending")
+    monkeypatch.setattr(
+        web_store,
+        "_PROFILE_CHECKER",
+        lambda _user_id: {
+            "premium": False, "plan": "free", "expires": "", "expires_at": "",
+            "days_remaining": None, "referrals": 3, "referral_earned": 90,
+            "referral_spent": 13,
+        },
+    )
+    monkeypatch.setattr(
+        web_store, "_REFERRAL_LINK_CHECKER",
+        lambda user_id: f"https://t.me/Tod4S3Bot?start=ref_{user_id}",
+    )
+
+    with urlopen(_authorized(f"{app_server}/api/app/profile"), timeout=3) as response:
+        payload = json.loads(response.read())
+
+    assert payload["referral_link"] == "https://t.me/Tod4S3Bot?start=ref_4242"
+    assert payload["referrals"] == 3
+
+
+def test_mobile_redemption_returns_delivery_result_and_safe_order(app_server, monkeypatch):
+    order = {
+        "id": "order-1", "user_id": 4242, "buyer_name": "Ana", "username": "ana",
+        "item_id": "file-1", "status": "processing", "method": "saldo de referidos",
+        "amount_referral": 30, "created_at": "2026-12-07T10:00:00Z",
+        "item": {
+            "id": "file-1", "kind": "file", "title": "Archivo",
+            "filename": "archivo.pdf", "file_id": "private-file-id",
+        },
+    }
+    monkeypatch.setattr(web_store, "_STORE_REDEEM", lambda *_args: (True, "ok", order, 50))
+    delivered_orders = []
+    monkeypatch.setattr(
+        web_store, "_STORE_DELIVER_ORDER",
+        lambda value: delivered_orders.append(value) or True,
+    )
+
+    with urlopen(_authorized(
+        f"{app_server}/api/app/store/redeem", "POST",
+        {"item_id": "file-1", "request_id": "a" * 32},
+    ), timeout=3) as response:
+        payload = json.loads(response.read())
+
+    assert response.status == 201
+    assert payload["ok"] is True
+    assert payload["delivered"] is True
+    assert payload["balance"] == 50
+    assert payload["order"]["item"] == {
+        "id": "file-1", "kind": "file", "title": "Archivo", "filename": "archivo.pdf",
+    }
+    assert "private-file-id" not in json.dumps(payload)
+    assert delivered_orders == [order]
+
+
+def test_mobile_cash_order_uses_manual_bot_payment_flow(app_server, monkeypatch):
+    order = {
+        "id": "order-2", "user_id": 4242, "item_id": "file-2", "status": "awaiting_method",
+        "amount_cup": 100, "amount_referral": 0,
+        "item": {"id": "file-2", "kind": "file", "title": "Manual", "filename": "manual.pdf"},
+    }
+    created = []
+    notified = []
+    monkeypatch.setattr(
+        web_store, "_STORE_CASH_ORDER",
+        lambda user_id, item_id, name, username, request_id: (
+            created.append((user_id, item_id, request_id)) or order
+        ),
+    )
+    monkeypatch.setattr(
+        web_store, "_STORE_CASH_ORDER_NOTIFIER",
+        lambda value: notified.append(value) or True,
+    )
+
+    with urlopen(_authorized(
+        f"{app_server}/api/app/store/order", "POST",
+        {"item_id": "file-2", "request_id": "d" * 32},
+    ), timeout=3) as response:
+        payload = json.loads(response.read())
+
+    assert response.status == 201
+    assert payload["ok"] is True and payload["notified"] is True
+    assert created == [(4242, "file-2", "d" * 32)]
+    assert notified == [order]
+
+
+def test_mobile_redemption_does_not_charge_when_delivery_bridge_is_unavailable(app_server, monkeypatch):
+    charged = []
+    monkeypatch.setattr(
+        web_store, "_STORE_REDEEM",
+        lambda *_args: charged.append(True) or (True, "ok", {}, 0),
+    )
+    monkeypatch.setattr(web_store, "_STORE_DELIVER_ORDER", None)
+
+    with pytest.raises(HTTPError) as unavailable:
+        urlopen(_authorized(
+            f"{app_server}/api/app/store/redeem", "POST",
+            {"item_id": "file-1", "request_id": "e" * 32},
+        ), timeout=3)
+
+    assert unavailable.value.code == 503
+    assert charged == []
